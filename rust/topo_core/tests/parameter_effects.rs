@@ -93,7 +93,7 @@ fn chain_with(
     };
     let ridges =
         build_ridges(&ctx.coarse, &ctx.valid, &ctx.hydro, &ctx.pyramid, &ctx.landform).unwrap();
-    let units = build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges).unwrap();
+    let units = build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges, &ctx.pyramid).unwrap();
     let _ = low_relief;
     (ctx, ridges, units)
 }
@@ -258,7 +258,7 @@ fn low_relief_threshold_changes_relative_position() {
 fn units_helper(ctx: &Context) -> topo_core::slope_unit::SlopeUnits {
     let ridges =
         build_ridges(&ctx.coarse, &ctx.valid, &ctx.hydro, &ctx.pyramid, &ctx.landform).unwrap();
-    build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges).unwrap()
+    build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges, &ctx.pyramid).unwrap()
 }
 
 /// hill_elevation_max_m 决定丘陵/山地归类边界

@@ -532,3 +532,224 @@ mod tests {
         assert!(seeds.contains(&100), "seeds={:?}", seeds);
     }
 }
+
+// ---------------- 自适应峰顶 watershed 山体单元(本轮 Task 3) ----------------
+
+use crate::error::Result;
+use crate::input::RasterShape;
+use crate::scale::ScalePyramid;
+
+/// 自适应山体单元产品
+#[derive(Debug, Clone)]
+pub struct MountainUnits {
+    pub unit_id: Vec<u32>,
+    pub peak_seed: Vec<bool>,
+    pub prominence_m: Vec<f32>,
+    pub unit_count: u32,
+}
+
+/// 自适应峰顶种子 + 屏障约束 watershed:
+/// - seed_radius = clip(0.20*R0, 50, 400) m, prominence_min = max(3, 0.03*H*);
+/// - 降序 (高程, 突出度, 逆索引) 非极大值抑制, 距离低于两峰较小自适应半径才抑制;
+/// - 水系/强脊/无效为不可穿越屏障, 屏障像元标 0。
+pub fn adaptive_mountain_units(
+    dem: &[f32],
+    valid: &[bool],
+    shape: RasterShape,
+    pyramid: &ScalePyramid,
+    valley: &[bool],
+    ridge: &[bool],
+) -> Result<MountainUnits> {
+    let w = shape.width;
+    let h = shape.height;
+    let n = w * h;
+    // 种子检测在"局地正地形场"(金字塔 DEV = z - 局地中位数, legacy TPI
+    // 语义, 设计 3.1 保留)上进行: 叠加在倾斜坡面上的 50-100 m 肩丘
+    // 在高程上不是局部最大(基座坡降可超过丘高), 但在 DEV 场上是真峰
+    let mut dev = vec![0f32; n];
+    for (i, d_out) in dev.iter_mut().enumerate() {
+        let seed_radius = (0.20 * pyramid.characteristic_scale_m[i] as f64).clamp(50.0, 400.0);
+        // 最近尺度层
+        let mut best = &pyramid.layers[0];
+        let mut bd = f64::INFINITY;
+        for layer in &pyramid.layers {
+            let d = (layer.radius_m - seed_radius).abs();
+            if d < bd {
+                bd = d;
+                best = layer;
+            }
+        }
+        *d_out = best.deviation_m[i];
+    }
+    let (prom, is_peak) = prominence_map(&dev, w, h);
+    // seed 半径的"尺度"取该峰自身被完整包围的局地尺度(最小金字塔尺度
+    // s 使窗内起伏 >= 2*prominence), 而非环境 R0: 环境尺度会把叠加在
+    // 大坡面上的 50-100 m 肩丘抑制掉(设计 10.1 要求其独立保留)
+    let radius_of = |i: usize| -> f64 {
+        let need = 2.0 * prom[i];
+        let mut local = pyramid.layers.last().map(|l| l.radius_m).unwrap_or(500.0);
+        for layer in &pyramid.layers {
+            if layer.relief_m[i].is_finite() && layer.relief_m[i] >= need {
+                local = layer.radius_m;
+                break;
+            }
+        }
+        (0.20 * local).clamp(50.0, 400.0)
+    };
+    let prom_min_of = |i: usize| -> f32 {
+        (0.03 * pyramid.characteristic_relief_m[i]).max(3.0)
+    };
+    // 候选峰: 突出度达标
+    let mut cands: Vec<usize> = (0..n)
+        .filter(|&i| valid[i] && is_peak[i] && prom[i] >= prom_min_of(i))
+        .collect();
+    // 降序 (DEV 高度, 突出度, 逆索引)
+    cands.sort_by(|&a, &b| {
+        dev[b]
+            .partial_cmp(&dev[a])
+            .unwrap()
+            .then(prom[b].partial_cmp(&prom[a]).unwrap())
+            .then(b.cmp(&a))
+    });
+    // 非极大值抑制: 距离 < min(两峰自适应半径) 抑制低序者
+    let kept: Vec<usize> = {
+        let mut kept: Vec<usize> = Vec::new();
+        for &c in &cands {
+            let rc = radius_of(c);
+            let suppressed = kept.iter().any(|&k| {
+                let dx = (k % w) as f64 - (c % w) as f64;
+                let dy = (k / w) as f64 - (c / w) as f64;
+                (dx * dx + dy * dy).sqrt() * shape.resolution_m < rc.min(radius_of(k))
+            });
+            if !suppressed {
+                kept.push(c);
+            }
+        }
+        kept
+    };
+    let mut peak_seed = vec![false; n];
+    let mut prom_out = vec![0f32; n];
+    for &k in &kept {
+        peak_seed[k] = true;
+        prom_out[k] = prom[k];
+    }
+    // 屏障 = 水系 ∪ 脊 ∪ 无效
+    let barrier: Vec<bool> = (0..n)
+        .map(|i| !valid[i] || valley[i] || ridge[i])
+        .collect();
+    let labels = watershed_with_barriers(dem, valid, &barrier, shape, &kept)?;
+    let unit_count = labels.iter().copied().max().unwrap_or(0);
+    Ok(MountainUnits {
+        unit_id: labels,
+        peak_seed,
+        prominence_m: prom_out,
+        unit_count,
+    })
+}
+
+/// 屏障约束 marker watershed: 从种子按 -dem 从高到低淹没;
+/// 屏障/无效像元恒 0; 无种子封闭区面积 > 4 像元时从其最高点补种。
+pub fn watershed_with_barriers(
+    dem: &[f32],
+    valid: &[bool],
+    barrier: &[bool],
+    shape: RasterShape,
+    seeds: &[usize],
+) -> Result<Vec<u32>> {
+    let w = shape.width;
+    let h = shape.height;
+    let n = w * h;
+    if dem.len() != n || valid.len() != n || barrier.len() != n {
+        return Err(crate::error::CoreError::Invalid(
+            "watershed_with_barriers 输入长度与网格不一致".into(),
+        ));
+    }
+    let mut labels = vec![0u32; n];
+    let mut heap: BinaryHeap<Reverse<(i64, u32, u32)>> = BinaryHeap::with_capacity(1024);
+    let mut next_label = 0u32;
+    let mut push_seed = |i: usize, labels: &mut [u32], heap: &mut BinaryHeap<Reverse<(i64, u32, u32)>>| {
+        if valid[i] && !barrier[i] && labels[i] == 0 {
+            next_label += 1;
+            labels[i] = next_label;
+            heap.push(Reverse((crate::hydro::ordered(-dem[i]), next_label, i as u32)));
+        }
+    };
+    for &s in seeds {
+        push_seed(s, &mut labels, &mut heap);
+    }
+    // 主泛洪
+    while let Some(Reverse((_e, lab, i))) = heap.pop() {
+        let xi = (i as usize % w) as isize;
+        let yi = (i as usize / w) as isize;
+        for (dx, dy) in N8 {
+            let nx = xi + dx;
+            let ny = yi + dy;
+            if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                continue;
+            }
+            let j = (ny as usize) * w + nx as usize;
+            if valid[j] && !barrier[j] && labels[j] == 0 {
+                labels[j] = lab;
+                heap.push(Reverse((crate::hydro::ordered(-dem[j]), lab, j as u32)));
+            }
+        }
+    }
+    // 无种子封闭区: 面积 > 4 像元的从最高点补种(迭代至稳定)
+    loop {
+        let mut unresolved = vec![false; n];
+        for i in 0..n {
+            if valid[i] && !barrier[i] && labels[i] == 0 {
+                unresolved[i] = true;
+            }
+        }
+        if !unresolved.iter().any(|&b| b) {
+            break;
+        }
+        let (comp, _) = label_connected(&unresolved, w, h);
+        let mut sizes: Vec<usize> = vec![0; comp.iter().copied().max().unwrap_or(0) as usize + 1];
+        for &c in &comp {
+            if c > 0 {
+                sizes[c as usize] += 1;
+            }
+        }
+        let mut seeded = false;
+        // 每个大封闭区从其最高点补种
+        for (cid, &sz) in sizes.iter().enumerate().skip(1) {
+            if sz <= 4 {
+                continue;
+            }
+            let mut best = usize::MAX;
+            let mut best_z = f32::NEG_INFINITY;
+            for (i, &c) in comp.iter().enumerate() {
+                if c as usize == cid && dem[i] > best_z {
+                    best_z = dem[i];
+                    best = i;
+                }
+            }
+            if best != usize::MAX {
+                push_seed(best, &mut labels, &mut heap);
+                seeded = true;
+            }
+        }
+        if !seeded {
+            break;
+        }
+        while let Some(Reverse((_e, lab, i))) = heap.pop() {
+            let xi = (i as usize % w) as isize;
+            let yi = (i as usize / w) as isize;
+            for (dx, dy) in N8 {
+                let nx = xi + dx;
+                let ny = yi + dy;
+                if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                    continue;
+                }
+                let j = (ny as usize) * w + nx as usize;
+                if valid[j] && !barrier[j] && labels[j] == 0 {
+                    labels[j] = lab;
+                    heap.push(Reverse((crate::hydro::ordered(-dem[j]), lab, j as u32)));
+                }
+            }
+        }
+    }
+    Ok(labels)
+}

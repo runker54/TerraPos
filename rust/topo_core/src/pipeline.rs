@@ -290,7 +290,7 @@ pub fn run_arrays(
     say(46.0, "脊线", "子流域边界 + 补充证据脊线...")?;
     let ridges =
         build_ridges(&coarse, &coarse_valid, &hydro, &pyramid, &morph.form)?;
-    let units = build_slope_units(&coarse, &coarse_valid, &hydro, &ridges)?;
+    let units = build_slope_units(&coarse, &coarse_valid, &hydro, &ridges, &pyramid)?;
     stage_times.push(("形态/脊线/单元".into(), t0.elapsed().as_secs_f32()));
 
     // ---- 7 几何 ----

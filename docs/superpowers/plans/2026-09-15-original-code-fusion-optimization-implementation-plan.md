@@ -335,17 +335,17 @@ git commit -m "fix: split dendritic streams into reach catchments"
 - Consumes: coarse geomorphic DEM, valid mask, `ScalePyramid`, stream/ridge barriers.
 - Produces: `adaptive_mountain_units(...) -> Result<MountainUnits>`; `SlopeUnits.mountain_unit_id`; `SlopeUnits.peak_seed`.
 
-- [ ] **Step 1: Write red tests for the 75 m and 30 m features**
+- [x] **Step 1: Write red tests for the 75 m and 30 m features**
 
 Assert the 75 m, 8 m-prominence hill yields one seed and a distinct label; the 30 m, 1.5 m mound yields neither. Add a two-peak test where a stream barrier prevents one watershed from crossing into the other valley.
 
-- [ ] **Step 2: Run and verify failure**
+- [x] **Step 2: Run and verify failure**
 
 Run: `cd rust; cargo test --release --test slope_geometry adaptive_mountain_units`
 
 Expected: missing `adaptive_mountain_units`.
 
-- [ ] **Step 3: Implement per-cell seed eligibility**
+- [x] **Step 3: Implement per-cell seed eligibility**
 
 ```rust
 pub fn adaptive_mountain_units(
@@ -364,7 +364,7 @@ let eligible = is_peak[i] && prominence[i] >= prominence_min;
 
 Perform deterministic non-maximum suppression in descending `(elevation, prominence, reverse index)` order. Suppress another eligible peak only when its Euclidean distance is below the smaller of the two adaptive radii. This retains a 50–100 m feature beside a large mountain without filling the landscape with sub-50 m seeds.
 
-- [ ] **Step 4: Implement constrained watershed**
+- [x] **Step 4: Implement constrained watershed**
 
 Extend the existing `watershed` with a new function accepting a `barrier` mask. Flood cells in descending DEM order from marker seeds; do not enqueue valley, strong-ridge, invalid, or NoData cells. Assign barrier cells zero. Fill a markerless enclosed region from its highest valid point only if its area exceeds four coarse cells.
 
@@ -375,11 +375,11 @@ pub fn watershed_with_barriers(
 ) -> Result<Vec<u32>>;
 ```
 
-- [ ] **Step 5: Intersect with hydrological slope units**
+- [x] **Step 5: Intersect with hydrological slope units**
 
 In `build_slope_units`, replace the current final unit label with a compact label for the tuple `(hydrological_unit_id, mountain_unit_id, aspect_partition)`. Split a hydrological unit whenever it contains at least two peak seeds, has `max(dv+dr) > 4*median(R0)`, or area exceeds `16*median(R0)^2`. Merge labels smaller than four coarse cells only to a non-barrier neighbour with the same mountain label.
 
-- [ ] **Step 6: Run tests and commit**
+- [x] **Step 6: Run tests and commit**
 
 Run: `cd rust; cargo test --release --test slope_geometry`
 

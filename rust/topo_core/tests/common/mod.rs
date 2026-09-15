@@ -263,7 +263,7 @@ pub fn full_chain(
     let ctx = build_context(dem, w, h, res);
     let ridges =
         build_ridges(&ctx.coarse, &ctx.valid, &ctx.hydro, &ctx.pyramid, &ctx.landform).unwrap();
-    let units = build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges).unwrap();
+    let units = build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges, &ctx.pyramid).unwrap();
     let geom = topo_core::slope_unit::build_slope_geometry(
         &ctx.coarse,
         &ctx.valid,

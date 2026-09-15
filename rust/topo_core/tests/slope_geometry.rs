@@ -57,7 +57,7 @@ fn mirrored_dem_has_matching_unit_areas() {
             &ctx.landform,
         )
         .unwrap();
-        build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges).unwrap()
+        build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges, &ctx.pyramid).unwrap()
     };
     let u1 = build(false);
     let u2 = build(true);
@@ -92,7 +92,7 @@ fn slope_units_do_not_cross_barriers() {
     let ctx = build_context(dem, 201, 201, 10.0);
     let ridges =
         build_ridges(&ctx.coarse, &ctx.valid, &ctx.hydro, &ctx.pyramid, &ctx.landform).unwrap();
-    let units = build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges).unwrap();
+    let units = build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges, &ctx.pyramid).unwrap();
     let cw = ctx.shape.width;
     for i in 0..units.unit_id.len() {
         if units.unit_id[i] != 0 {
@@ -173,7 +173,7 @@ fn full_geometry(
     let ctx = build_context(dem, w, h, res);
     let ridges =
         build_ridges(&ctx.coarse, &ctx.valid, &ctx.hydro, &ctx.pyramid, &ctx.landform).unwrap();
-    let units = build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges).unwrap();
+    let units = build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges, &ctx.pyramid).unwrap();
     let geom = build_slope_geometry(
         &ctx.coarse,
         &ctx.valid,
@@ -308,4 +308,115 @@ fn mirrored_distance_distributions_match() {
         (m1 - m2).abs() <= 25.0,
         "镜像距离中位差超 1 粗像元: {m1} vs {m2}"
     );
+}
+
+// ---------------- Task 3: 自适应峰顶 watershed 山体单元 ----------------
+
+use topo_core::segment::{adaptive_mountain_units, watershed_with_barriers};
+
+fn compound_ctx() -> (common::Context, Vec<bool>, Vec<bool>) {
+    let t = common::compound_mountain(361, 361, 10.0);
+    let ctx = common::build_context(t.dem, 361, 361, 10.0);
+    let valley = ctx.hydro.streams[0].clone();
+    let ridge = vec![false; ctx.coarse.len()];
+    (ctx, valley, ridge)
+}
+
+/// 粗层坐标: 复合地形原生 (x*m, y*m) -> 粗像元
+fn coarse_xy(ctx: &common::Context, xm: f64, ym: f64) -> usize {
+    let half = ctx.shape.width as f64 * 25.0 / 2.0;
+    let cx = ((half + xm) / 25.0).floor() as usize;
+    let cy = ((half + ym) / 25.0).floor() as usize;
+    cy.min(ctx.shape.height - 1) * ctx.shape.width + cx.min(ctx.shape.width - 1)
+}
+
+/// 75m/8m 肩丘: 一个种子 + 独立单元; 30m/1.5m 噪声丘: 无种子无独立单元
+#[test]
+fn adaptive_mountain_units_small_hill_and_noise() {
+    let (ctx, valley, ridge) = compound_ctx();
+    let mu = adaptive_mountain_units(
+        &ctx.coarse,
+        &ctx.valid,
+        ctx.shape,
+        &ctx.pyramid,
+        &valley,
+        &ridge,
+    )
+    .unwrap();
+    let hill = coarse_xy(&ctx, 280.0, -120.0);
+    let surround = coarse_xy(&ctx, 100.0, -120.0);
+    let noise = coarse_xy(&ctx, -220.0, 160.0);
+    let noise_far = coarse_xy(&ctx, -100.0, 160.0);
+    assert!(mu.peak_seed[hill], "75m/8m 肩丘应有峰顶种子");
+    assert!(
+        mu.unit_id[hill] != 0 && mu.unit_id[hill] != mu.unit_id[surround],
+        "肩丘单元 {:?} 必须独立于大坡面 {:?}",
+        mu.unit_id[hill],
+        mu.unit_id[surround]
+    );
+    assert!(!mu.peak_seed[noise], "30m/1.5m 噪声丘不得成为种子");
+    assert_eq!(
+        mu.unit_id[noise], mu.unit_id[noise_far],
+        "噪声丘不得形成独立单元"
+    );
+    assert!(mu.unit_count >= 2, "至少 2 个山体单元");
+}
+
+/// 河网屏障: watershed 不得跨屏障淹没对侧
+#[test]
+fn watershed_respects_barriers() {
+    // 两座峰(左右), 中间一条竖直 valley 屏障
+    let (w, h) = (61usize, 61usize);
+    let mut dem = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let dxl = (x as f64 - 15.0).abs();
+            let dxr = (x as f64 - 45.0).abs();
+            dem[y * w + x] =
+                (100.0 + 50.0 * (1.0 - (dxl / 12.0).min(1.0)).max(0.0) * 0.0 + {
+                    let l = 50.0 * (1.0 - dxl / 12.0).max(0.0);
+                    let r = 50.0 * (1.0 - dxr / 12.0).max(0.0);
+                    l + r
+                }) as f32;
+        }
+    }
+    let mut barrier = vec![false; w * h];
+    for y in 0..h {
+        barrier[y * w + 30] = true;
+    }
+    let valid = vec![true; w * h];
+    let shape = topo_core::input::RasterShape { width: w, height: h, resolution_m: 25.0 };
+    let labels = watershed_with_barriers(
+        &dem,
+        &valid,
+        &barrier,
+        shape,
+        &[15 * w + 30, 45 * w + 30],
+    )
+    .unwrap();
+    // 左峰标签不得出现在屏障右侧(除屏障自身 0)
+    let left = labels[30 * w + 15];
+    let right = labels[30 * w + 45];
+    assert!(left != 0 && right != 0 && left != right, "两峰应分属不同单元");
+    for y in 0..h {
+        for x in 31..w {
+            assert_ne!(
+                labels[y * w + x],
+                left,
+                "左峰 watershed 越过屏障至 ({x},{y})"
+            );
+        }
+    }
+    assert_eq!(labels[30 * w + 30], 0, "屏障像元必须为 0");
+}
+
+/// SlopeUnits 携带 mountain_unit_id 与 peak_seed
+#[test]
+fn slope_units_expose_mountain_products() {
+    let (dem, _) = common::v_valley(201, 201, 10.0);
+    let ctx = common::build_context(dem, 201, 201, 10.0);
+    let ridges = build_ridges(&ctx.coarse, &ctx.valid, &ctx.hydro, &ctx.pyramid, &ctx.landform).unwrap();
+    let units = build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges, &ctx.pyramid).unwrap();
+    assert_eq!(units.mountain_unit_id.len(), ctx.coarse.len());
+    assert_eq!(units.peak_seed.len(), ctx.coarse.len());
 }

@@ -22,6 +22,10 @@ pub struct SlopeUnits {
     pub ridge_mask: Vec<bool>,
     /// 河链集水区标识(透传自脊线模型, 供谷底对象聚合)
     pub subcatchment_id: Vec<u32>,
+    /// 自适应峰顶 watershed 山体单元(0=屏障/无种子区)
+    pub mountain_unit_id: Vec<u32>,
+    /// 峰顶种子
+    pub peak_seed: Vec<bool>,
     pub shape: RasterShape,
 }
 
@@ -31,6 +35,7 @@ pub fn build_slope_units(
     valid: &[bool],
     hydro: &HydroModel,
     ridges: &RidgeModel,
+    pyramid: &crate::scale::ScalePyramid,
 ) -> Result<SlopeUnits> {
     let w = hydro.shape.width;
     let h = hydro.shape.height;
@@ -165,12 +170,93 @@ pub fn build_slope_units(
         // 无合格邻居时保留小单元(总比无归属好)
     }
 
+    // ---- 山体 watershed 交集(本轮 Task 3): (水文单元, 山体单元) 元组重标 ----
+    // 大水文单元被峰顶 watershed 天然细分(含>=2 种子/超宽/超面积三条件);
+    // mountain=0(屏障/无种子区)保留水文标签不细分
+    let mountain = crate::segment::adaptive_mountain_units(
+        dem,
+        valid,
+        hydro.shape,
+        pyramid,
+        &valley_mask,
+        &ridge_mask,
+    )?;
+    let mut compact: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+    let mut unit_id_final = vec![0u32; unit_id.len()];
+    for i in 0..unit_id.len() {
+        if unit_id[i] == 0 {
+            continue;
+        }
+        let key = (unit_id[i], mountain.unit_id[i]);
+        let next = compact.len() as u32 + 1;
+        let lab = *compact.entry(key).or_insert(next);
+        unit_id_final[i] = lab;
+    }
+    // 小单元(<4 粗像元)仅并入同 mountain 标签的非屏障邻居
+    {
+        let mut sizes: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for &u in &unit_id_final {
+            if u != 0 {
+                *sizes.entry(u).or_default() += 1;
+            }
+        }
+        let small: Vec<u32> = sizes
+            .iter()
+            .filter(|(_, &s)| s < 4)
+            .map(|(&u, _)| u)
+            .collect();
+        for id in small {
+            let mut contact: std::collections::HashMap<(u32, u32), usize> =
+                std::collections::HashMap::new();
+            for i in 0..unit_id_final.len() {
+                if unit_id_final[i] != id {
+                    continue;
+                }
+                let x = (i % hydro.shape.width) as i64;
+                let y = (i / hydro.shape.width) as i64;
+                for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if nx < 0 || ny < 0 || nx >= hydro.shape.width as i64 || ny >= hydro.shape.height as i64 {
+                        continue;
+                    }
+                    let j = (ny as usize) * hydro.shape.width + nx as usize;
+                    let other = unit_id_final[j];
+                    if other != 0 && other != id {
+                        *contact
+                            .entry((other, mountain.unit_id[j]))
+                            .or_default() += 1;
+                    }
+                }
+            }
+            // 目标必须与该小单元同 mountain 标签
+            let my_mountain = (0..unit_id_final.len())
+                .find(|&i| unit_id_final[i] == id)
+                .map(|i| mountain.unit_id[i])
+                .unwrap_or(0);
+            let best = contact
+                .iter()
+                .filter(|((_, m), _)| *m == my_mountain)
+                .max_by_key(|((u, _), c)| (**c, *u))
+                .map(|((u, _), _)| *u);
+            if let Some(target) = best {
+                for u in unit_id_final.iter_mut() {
+                    if *u == id {
+                        *u = target;
+                    }
+                }
+            }
+        }
+    }
+
     Ok(SlopeUnits {
-        unit_id,
+        unit_id: unit_id_final,
         aspect_sector,
         valley_mask,
         ridge_mask,
         subcatchment_id: ridges.subcatchment_id.clone(),
+        mountain_unit_id: mountain.unit_id,
+        peak_seed: mountain.peak_seed,
         shape: hydro.shape,
     })
 }
