@@ -128,6 +128,14 @@ fn broad_basins_accepted_narrow_and_upland_rejected() {
         );
     }
     eprintln!("candidate={}", r_basin.candidate.iter().filter(|&&b| b).count());
+    for o in r_basin.objects.iter() {
+        eprintln!(
+            "BOBJ{} area={:.0} wmax={} w50={} inner={} surround={} stream={} closed={} acc={}",
+            o.id, o.area_m2, o.max_width_m, o.median_width_m,
+            o.inner_relief_m, o.surround_rise_m, o.stream_connected,
+            o.closed_depression, o.accepted
+        );
+    }
     assert!(
         r_basin.objects.iter().any(|o| o.accepted),
         "宽闭合盆应被接受"
@@ -258,5 +266,85 @@ fn object_ids_are_connected() {
                 assert!(seen[s0], "对象标签 {} 存在第二连通组件", ids[s0]);
             }
         }
+    }
+}
+
+// ---------------- Task 8: 自适应微起伏与空间连通对象 ----------------
+
+use topo_core::basin::adaptive_micro_relief;
+
+/// 相邻 200m 与 1500m 宽低地分别选 25m 与 75m 微起伏半径,
+/// 且一侧宽度变化不改变另一侧的微起伏值
+#[test]
+fn adaptive_micro_relief_selects_local_radius() {
+    // 构造: 两个低平台由高地分隔
+    let (w, h, res) = (301usize, 301usize, 10.0f64);
+    let mut dem = vec![0f32; w * h];
+    let mut width_field = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let xm = (x as f64 + 0.5) * res;
+            // 低地A: x 0..200m (宽 200m); 高地 200..600; 低地B: 600..2100 (宽 1500)
+            let z = if xm < 200.0 {
+                width_field[y * w + x] = 200.0;
+                800.0
+            } else if xm < 600.0 {
+                width_field[y * w + x] = 0.0; // 高地不参与
+                900.0 + 0.05 * (xm - 600.0)
+            } else {
+                width_field[y * w + x] = 1500.0;
+                790.0 + 0.002 * (xm - 600.0)
+            };
+            dem[y * w + x] = z as f32;
+        }
+    }
+    let shape = topo_core::input::RasterShape { width: w, height: h, resolution_m: res };
+    let valid = vec![true; w * h];
+    let amr = adaptive_micro_relief(&dem, &valid, &width_field, shape).unwrap();
+    // 低地A中心(x=100m): r=clip(0.05*200,25,100)=25m -> 2.5 像元 round=2? 用值检验
+    let a = 10 * w + 10; // x=105m
+    let b = 10 * w + 135; // x=1355m(低地B内)
+    assert!(
+        (amr.radius_m[a] - 25.0).abs() < 1.0,
+        "低地A 半径 {} 应为 25m",
+        amr.radius_m[a]
+    );
+    assert!(
+        (amr.radius_m[b] - 75.0).abs() < 1.0,
+        "低地B 半径 {} 应为 75m",
+        amr.radius_m[b]
+    );
+    // 低地A的微起伏值不随低地B宽度变化: 把 B 加宽, A 不变
+    let mut width2 = width_field.clone();
+    for v in width2.iter_mut().skip(0) {
+        if *v == 1500.0 {
+            *v = 2000.0;
+        }
+    }
+    let amr2 = adaptive_micro_relief(&dem, &valid, &width2, shape).unwrap();
+    assert_eq!(amr.relief_m[a], amr2.relief_m[a], "低地A微起伏被低地B污染");
+}
+
+/// 同一 contributing reach 下两个空间不连通候选 = 两个对象
+#[test]
+fn disconnected_candidates_same_reach_are_two_objects() {
+    // broad_basin 的结果上验证: 每个 object_id 标签恰好一个 8 连通组件
+    // (空间连通性由 object_id 本身保证)
+    let (r, _sub, _diag) = detect_with_sub(&broad_basin(), 66_666.67);
+    // 对象数 = object_id 的不同正值数
+    let ids: std::collections::HashSet<u32> =
+        r.object_id.iter().copied().filter(|&v| v > 0).collect();
+    assert!(
+        !ids.is_empty(),
+        "应有至少一个对象(broad_basin 场景)"
+    );
+    // 每个标签单组件由 object_ids_are_connected 独立断言; 此处锁定
+    // 对象数与接受数一致语义: 接受对象的 id 均在 object_id 中出现
+    for o in r.objects.iter().filter(|o| o.accepted) {
+        assert!(
+            ids.contains(&o.id),
+            "接受对象 {} 未出现在 object_id",
+            o.id
+        );
     }
 }

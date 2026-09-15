@@ -5,7 +5,7 @@
 //! 宽度核心在原候选域内重建完整边界, 不输出纯腐蚀核心。
 
 use crate::distance::edt_with_index;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::geomorphon::MorphEvidence;
 use crate::hydro::HydroModel;
 use crate::input::RasterShape;
@@ -41,6 +41,8 @@ pub struct BasinResult {
     pub core: Vec<bool>,
     pub mask: Vec<bool>,
     pub objects: Vec<BasinObject>,
+    /// 空间连通对象标签(8 连通组件 id; 与 subcatchment 无关)
+    pub object_id: Vec<u32>,
 }
 
 /// 亚类坡度上限(低丘/高丘/低山/中山/高山/极高山)
@@ -126,6 +128,138 @@ fn fill_small_holes(mask: &mut [bool], w: usize, h: usize, comp: &[usize], hole_
     }
 }
 
+/// 自适应微起伏: 半径随局部坡面宽度 L 选择预计算层
+#[derive(Debug, Clone)]
+pub struct AdaptiveMicroRelief {
+    pub relief_m: Vec<f32>,
+    pub radius_m: Vec<f32>,
+}
+
+/// r_micro = clip(0.05*L, 25, 100) m; 逐像元取 [25,50,75,100] 最近层。
+/// 层顺序计算, 不驻留全部层; 禁止用首个候选像元的半径生成全区唯一层。
+pub fn adaptive_micro_relief(
+    dem: &[f32],
+    valid: &[bool],
+    local_width_m: &[f32],
+    shape: RasterShape,
+) -> Result<AdaptiveMicroRelief> {
+    let w = shape.width;
+    let h = shape.height;
+    let n = w * h;
+    if dem.len() != n || valid.len() != n || local_width_m.len() != n {
+        return Err(CoreError::Invalid("adaptive_micro_relief 输入长度不一致".into()));
+    }
+    const RADII: [f64; 4] = [25.0, 50.0, 75.0, 100.0];
+    let mut relief_m = vec![f32::NAN; n];
+    let mut radius_m = vec![0f32; n];
+    for &radius in RADII.iter() {
+        let r_px = ((radius / shape.resolution_m).round() as usize).max(1);
+        let layer = crate::filter::focal_relief(dem, w, h, 2 * r_px + 1);
+        for i in 0..n {
+            if !valid[i] || !local_width_m[i].is_finite() {
+                continue;
+            }
+            let target = (0.05 * local_width_m[i] as f64).clamp(25.0, 100.0);
+            let nearest = RADII
+                .iter()
+                .copied()
+                .min_by(|a, b| {
+                    (a - target).abs().partial_cmp(&(b - target).abs()).unwrap()
+                })
+                .unwrap_or(25.0);
+            if (nearest - radius).abs() < 1e-9 {
+                relief_m[i] = layer[i];
+                radius_m[i] = radius as f32;
+            }
+        }
+    }
+    Ok(AdaptiveMicroRelief { relief_m, radius_m })
+}
+
+/// 受山脊约束的候选闭运算桥接(同 reach 内、不穿脊), 再 8 连通标记。
+/// 返回 (对象标签, 对象数)。
+fn connected_objects_constrained(
+    candidate: &[bool],
+    ridge: &[bool],
+    reach: &[u32],
+    valid: &[bool],
+    shape: RasterShape,
+    bridge_radius_m: f64,
+) -> (Vec<u32>, u32) {
+    let w = shape.width;
+    let h = shape.height;
+    let n = w * h;
+    // 桥接: 距候选 <= 半径 且 !ridge 且同 reach 的像元并入
+    let mut bridged = candidate.to_vec();
+    if bridge_radius_m > 0.0 {
+        let r_px = (bridge_radius_m / shape.resolution_m).ceil() as usize;
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if !valid[i] || bridged[i] || ridge[i] {
+                    continue;
+                }
+                let mut hit = false;
+                'outer: for dy in -(r_px as i64)..=(r_px as i64) {
+                    for dx in -(r_px as i64)..=(r_px as i64) {
+                        let nx = x as i64 + dx;
+                        let ny = y as i64 + dy;
+                        if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                            continue;
+                        }
+                        let j = (ny as usize) * w + nx as usize;
+                        if candidate[j]
+                            && valid[j]
+                            && !ridge[j]
+                            && (reach[i] == 0 || reach[j] == 0 || reach[i] == reach[j])
+                        {
+                            hit = true;
+                            break 'outer;
+                        }
+                    }
+                }
+                if hit {
+                    bridged[i] = true;
+                }
+            }
+        }
+    }
+    // 8 连通标记(桥接像元也参与, 但最终对象掩膜仍以候选为准)
+    let (lab, ncomp) = {
+        let mut lab = vec![0u32; n];
+        let mut cur = 0u32;
+        let mut stack: Vec<usize> = Vec::new();
+        for s0 in 0..n {
+            if !bridged[s0] || lab[s0] != 0 {
+                continue;
+            }
+            cur += 1;
+            lab[s0] = cur;
+            stack.push(s0);
+            while let Some(i) = stack.pop() {
+                let x = (i % w) as i64;
+                let y = (i / w) as i64;
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        let nx = x + dx;
+                        let ny = y + dy;
+                        if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                            continue;
+                        }
+                        let j = (ny as usize) * w + nx as usize;
+                        if bridged[j] && lab[j] == 0 {
+                            lab[j] = cur;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        (lab, cur)
+    };
+    (lab, ncomp)
+}
+
 /// 检测盆地对象并重建完整边界
 #[allow(clippy::too_many_arguments)]
 pub fn detect_basins(
@@ -182,9 +316,10 @@ pub fn detect_basins(
         }
     }
 
-    // 1) 像元候选: 下部证据 + 低 q + 低坡 + 微平 + 近水/洼地 + 多尺度保持
+    // 1) 像元候选: 下部证据 + 低 q + 低坡 + 微平(自适应半径) + 近水/洼地 + 多尺度保持
     let mut candidate = vec![false; n];
-    let mut relief_micro: Vec<f32> = Vec::new();
+    let amr = adaptive_micro_relief(dem, valid, &geometry.local_width_m, shape)?;
+    let relief_micro = amr.relief_m;
     for i in 0..n {
         if !valid[i] || !morph.lower[i].is_finite() {
             continue;
@@ -198,22 +333,12 @@ pub fn detect_basins(
         }
         let h_star = pyramid.characteristic_relief_m[i].max(0.0);
         let l = geometry.local_width_m[i];
-        let l_ref = if l.is_finite() {
-            l
-        } else {
-            2.0 * pyramid.characteristic_scale_m[i]
-        };
         let slope_limit = SLOPE_LIMITS[subclass_index(dem[i], h_star)] * tendency_factor;
         if morph.slope_deg[i] > slope_limit {
             continue;
         }
         let h_micro_max = (0.03 * h_star).clamp(3.0, 12.0) * tendency_factor;
-        if relief_micro.is_empty() {
-            let r_micro_m = (0.05 * l_ref.max(500.0)).clamp(25.0, 100.0);
-            let r_micro_px = ((r_micro_m as f64 / res).round() as usize).max(1);
-            relief_micro = crate::filter::focal_relief(dem, w, h, 2 * r_micro_px + 1);
-        }
-        if relief_micro[i] > h_micro_max {
+        if !(relief_micro[i].is_finite() && relief_micro[i] <= h_micro_max) {
             continue;
         }
         let hand_max = (0.02 * h_star + 2.0).clamp(5.0, 20.0) * tendency_factor;
@@ -243,84 +368,36 @@ pub fn detect_basins(
         candidate[i] = true;
     }
 
-    // 2) 对象组成: 同一谷底单元内的候选聚合为同一对象(规格 11.3),
-    // 谷屏障上的候选(unit 0)并入相邻单元对象, 避免河链把盆底切碎
+    // 2) 对象组成: 受脊约束的 8 邻域连通组件(设计 7.4/本轮 Task 8)——
+    // subcatchment/reach 只约束桥接, 不定义对象身份; 同 reach 下
+    // 空间不连通的低地必须是两个对象
     let mut objects: Vec<BasinObject> = Vec::new();
     let mut components: Vec<Vec<usize>> = Vec::new();
     let outside: Vec<bool> = (0..n).map(|i| valid[i] && !candidate[i]).collect();
     let (_src, dist_edge) = edt_with_index(&outside, w, h);
-    let mut lab = vec![usize::MAX; n];
-    {
-        let mut obj_of_unit: std::collections::HashMap<u32, usize> =
-            std::collections::HashMap::new();
-        // 闭合洼地汇流区整体聚合为单一对象键
-        let closed_key = u32::MAX;
-        for i in 0..n {
-            if !candidate[i] {
-                continue;
-            }
-            // 键 = 河链集水区: 同一汇流区的低平带是同一谷底对象;
-            // 闭合洼地汇流区整体为单一对象
-            let u = if closed_region[i] {
-                closed_key
-            } else {
-                units.subcatchment_id[i]
-            };
-            let oi = *obj_of_unit.entry(u).or_insert_with(|| {
-                components.push(Vec::new());
-                components.len() - 1
-            });
-            lab[i] = oi;
-            components[oi].push(i);
+    let reach = &hydro.reaches.contributing_reach_id;
+    // 桥接半径: clip(0.03*中位 L, 25, 100) m
+    let mut widths: Vec<f32> = geometry
+        .local_width_m
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    widths.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med_l_global = if widths.is_empty() { 500.0 } else { widths[widths.len() / 2] };
+    let bridge_m = (0.03 * med_l_global as f64).clamp(25.0, 100.0);
+    let (obj_lab, obj_count) =
+        connected_objects_constrained(&candidate, &units.ridge_mask, reach, valid, shape, bridge_m);
+    for cid in 1..=obj_count as usize {
+        let comp: Vec<usize> = (0..n).filter(|&i| obj_lab[i] as usize == cid).collect();
+        // 桥接像元不计入候选对象(仅用于连通), 过滤回纯候选
+        let comp: Vec<usize> = comp.into_iter().filter(|&i| candidate[i]).collect();
+        if comp.is_empty() {
+            continue;
         }
-        // 屏障候选两遍赋值: 各自归入邻接单元对象, 屏障像元之间
-        // 不得互为桥(否则河链会把地形上分隔的对象串联)
-        let mut barrier_targets: Vec<(usize, Option<usize>)> = Vec::new();
-        for i in 0..n {
-            if !candidate[i] || units.unit_id[i] != 0 {
-                continue;
-            }
-            let x = (i % w) as i64;
-            let y = (i / w) as i64;
-            let mut target: Option<usize> = None;
-            for (dx, dy) in [
-                (-1i64, 0i64),
-                (1, 0),
-                (0, -1),
-                (0, 1),
-                (-1, -1),
-                (1, -1),
-                (-1, 1),
-                (1, 1),
-            ] {
-                let nx = x + dx;
-                let ny = y + dy;
-                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                    continue;
-                }
-                let j = (ny as usize) * w + nx as usize;
-                if candidate[j] && lab[j] != usize::MAX {
-                    target = Some(match target {
-                        Some(t) => t.min(lab[j]),
-                        None => lab[j],
-                    });
-                }
-            }
-            barrier_targets.push((i, target));
-        }
-        for (i, target) in barrier_targets {
-            match target {
-                Some(oi) => {
-                    lab[i] = oi;
-                    components[oi].push(i);
-                }
-                None => {
-                    lab[i] = components.len();
-                    components.push(vec![i]);
-                }
-            }
-        }
+        components.push(comp);
     }
+    let lab = obj_lab.clone();
     for (k, comp) in components.iter().enumerate() {
         if comp.is_empty() {
             continue;
@@ -518,7 +595,7 @@ pub fn detect_basins(
                     continue;
                 }
                 let j = (ny as usize) * w + nx as usize;
-                if candidate[j] && lab[j] == k && !mask[j] {
+                if candidate[j] && lab[j] as usize == k && !mask[j] {
                     mask[j] = true;
                     stack.push(j);
                 }
@@ -533,5 +610,6 @@ pub fn detect_basins(
         core,
         mask,
         objects,
+        object_id: obj_lab,
     })
 }

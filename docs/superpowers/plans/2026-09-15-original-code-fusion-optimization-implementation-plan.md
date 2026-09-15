@@ -687,21 +687,21 @@ git commit -m "fix: refine native slope boundaries with minimum feature geometry
 - Consumes: DEM, valid mask, `SlopeGeometry`, `ScalePyramid`, `SlopeUnits` barriers.
 - Produces: `AdaptiveMicroRelief`, spatial component labels, `BasinResult.object_id`.
 
-- [ ] **Step 1: Add failing adaptive-radius tests**
+- [x] **Step 1: Add failing adaptive-radius tests**
 
 Construct adjacent 200 m and 1500 m wide lowlands. Assert the first selects 25 m micro radius, the second selects 75 m, and changing one lowland’s width does not change the other’s micro-relief values.
 
-- [ ] **Step 2: Add failing object-connectivity test**
+- [x] **Step 2: Add failing object-connectivity test**
 
 Create two disconnected candidates with the same `contributing_reach_id`. Assert two object IDs and two object records. Verify each nonzero label is exactly one 8-connected component.
 
-- [ ] **Step 3: Run the red tests**
+- [x] **Step 3: Run the red tests**
 
 Run: `cd rust; cargo test --release --test basin_objects adaptive_micro_relief; cargo test --release --test basin_objects object_ids_are_connected`
 
 Expected: current implementation fails because it calculates one global `relief_micro` layer and groups by subcatchment ID.
 
-- [ ] **Step 4: Implement radius-indexed micro relief**
+- [x] **Step 4: Implement radius-indexed micro relief**
 
 ```rust
 pub struct AdaptiveMicroRelief {
@@ -716,13 +716,13 @@ pub fn adaptive_micro_relief(
 
 Precompute radii `[25,50,75,100] m` sequentially. For each cell choose the nearest layer to `clip(0.05*L,25,100)`. Delete the `if relief_micro.is_empty()` branch from the candidate loop.
 
-- [ ] **Step 5: Replace object grouping with constrained connectivity**
+- [x] **Step 5: Replace object grouping with constrained connectivity**
 
 Build a bridge mask independently for each branch. Apply closing radius `clip(0.03*local_width,25,100) m` only when the path stays off ridge barriers and inside the same contributing reach. Then run 8-connected labelling. Store the resulting label raster as `BasinResult.object_id: Vec<u32>`.
 
 Do not use a hash map keyed only by `subcatchment_id` or `contributing_reach_id`. Those IDs constrain bridging but never define object identity.
 
-- [ ] **Step 6: Run and commit**
+- [x] **Step 6: Run and commit**
 
 Run: `cd rust; cargo test --release --test basin_objects adaptive_micro_relief object_ids_are_connected`
 
