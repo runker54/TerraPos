@@ -362,7 +362,8 @@ pub fn run_arrays(
         &units,
         &geom,
         &pyramid,
-        &morph,
+        &positions.q_fused,
+        &coarse_slope_p90(&coarse, &coarse_valid, &prepared, hydro.shape, resolved.coarse_res_m),
         &BasinConfig {
             tendency: params.basin_tendency,
             min_area_m2: params.basin_min_area_m2,
@@ -498,6 +499,52 @@ fn demo_meta(shape: RasterShape) -> Result<GeoMeta> {
 }
 
 /// 粗层 valid-aware 均值(与 hydro 网格一致)
+/// 原生 Horn 坡度按粗层块聚合 P90(开放分支坡度判据)
+fn coarse_slope_p90(
+    _coarse: &[f32],
+    _coarse_valid: &[bool],
+    prepared: &PreparedDem,
+    cshape: RasterShape,
+    coarse_res_m: f64,
+) -> Vec<f32> {
+    let native = prepared.shape;
+    let (w, h, res) = (native.width, native.height, native.resolution_m);
+    let slope = crate::terrain::slope_horn_degrees(&prepared.raw, w, h, res);
+    let cw = cshape.width;
+    let ch = cshape.height;
+    let mut out = vec![0f32; cw * ch];
+    let edge = |i: usize, total: usize| -> (usize, usize) {
+        let s = ((i as f64 * coarse_res_m / res).round() as usize).min(total);
+        let e = (((i + 1) as f64 * coarse_res_m / res).round() as usize)
+            .min(total)
+            .max(s + 1)
+            .min(total.max(s));
+        (s, e.min(total))
+    };
+    for cy in 0..ch {
+        let (y0, y1) = edge(cy, h);
+        for cx in 0..cw {
+            let (x0, x1) = edge(cx, w);
+            let mut vals: Vec<f32> = Vec::new();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = y * w + x;
+                    if prepared.valid[i] && slope[i].is_finite() {
+                        vals.push(slope[i]);
+                    }
+                }
+            }
+            if vals.is_empty() {
+                out[cy * cw + cx] = f32::INFINITY;
+            } else {
+                vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                out[cy * cw + cx] = vals[(vals.len() as f32 * 0.90) as usize % vals.len()];
+            }
+        }
+    }
+    out
+}
+
 fn coarse_average(
     prepared: &PreparedDem,
     coarse_res_m: f64,

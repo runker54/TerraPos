@@ -533,8 +533,14 @@ pub fn build_slope_geometry(
         } else {
             f32::NAN
         };
-        let qd = if has_v && l.is_finite() {
-            (dv_i / (dv_i + dr_i + 0.001)).clamp(0.0, 1.0)
+        // qd: L 完整时用 dv/(dv+dr); 脊锚因图幅截断缺失(L=NaN)时
+        // 以 2*R* 为坡面宽度一阶估计, 保持单调且有限
+        let qd = if has_v {
+            if l.is_finite() {
+                (dv_i / (dv_i + dr_i + 0.001)).clamp(0.0, 1.0)
+            } else {
+                (dv_i / (2.0 * geom.adaptive_scale_m[i] + 0.001)).clamp(0.0, 1.0)
+            }
         } else {
             f32::NAN
         };

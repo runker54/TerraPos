@@ -6,7 +6,6 @@
 
 use crate::distance::edt_with_index;
 use crate::error::{CoreError, Result};
-use crate::geomorphon::MorphEvidence;
 use crate::hydro::HydroModel;
 use crate::input::RasterShape;
 use crate::pipeline::BasinTendency;
@@ -20,6 +19,21 @@ pub struct BasinConfig {
     pub min_area_m2: f64,
 }
 
+/// 盆地分支: 闭合山间盆地 / 开放宽谷冲积平地
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasinBranch {
+    Closed,
+    OpenValley,
+}
+
+pub const REJECT_AREA: u16 = 1 << 0;
+pub const REJECT_WIDTH: u16 = 1 << 1;
+pub const REJECT_INNER_RELIEF: u16 = 1 << 2;
+pub const REJECT_ENCLOSURE: u16 = 1 << 3;
+pub const REJECT_HYDROLOGY: u16 = 1 << 4;
+pub const REJECT_PERSISTENCE: u16 = 1 << 5;
+pub const REJECT_NO_CORE: u16 = 1 << 6;
+
 /// 单个盆地对象诊断特征
 #[derive(Debug, Clone)]
 pub struct BasinObject {
@@ -31,6 +45,8 @@ pub struct BasinObject {
     pub surround_rise_m: f32,
     pub stream_connected: bool,
     pub closed_depression: bool,
+    pub branch: BasinBranch,
+    pub rejection_flags: u16,
     pub accepted: bool,
 }
 
@@ -43,6 +59,10 @@ pub struct BasinResult {
     pub objects: Vec<BasinObject>,
     /// 空间连通对象标签(8 连通组件 id; 与 subcatchment 无关)
     pub object_id: Vec<u32>,
+    /// 闭合分支候选
+    pub closed_candidate: Vec<bool>,
+    /// 开放宽谷分支候选
+    pub open_valley_candidate: Vec<bool>,
 }
 
 /// 亚类坡度上限(低丘/高丘/低山/中山/高山/极高山)
@@ -270,7 +290,8 @@ pub fn detect_basins(
     units: &SlopeUnits,
     geometry: &SlopeGeometry,
     pyramid: &ScalePyramid,
-    morph: &MorphEvidence,
+    q_fused_coarse: &[f32],
+    native_slope_p90_coarse: &[f32],
     cfg: &BasinConfig,
 ) -> Result<BasinResult> {
     let w = shape.width;
@@ -284,8 +305,7 @@ pub fn detect_basins(
         BasinTendency::Loose => 1.15,
     };
 
-    // 闭合洼地汇流区(规格 8.3: 独立水文子系统): 从深洼环沿 flow_to
-    // 反向 BFS; 洼地豁免只授予区内像元, 深洼环(溢口边缘)本身不豁免
+    // 闭合洼地汇流区(规格 8.3)
     let mut closed_region = vec![false; n];
     {
         let mut stack: Vec<usize> = (0..n).filter(|&i| hydro.deep_sink[i]).collect();
@@ -316,67 +336,107 @@ pub fn detect_basins(
         }
     }
 
-    // 1) 像元候选: 下部证据 + 低 q + 低坡 + 微平(自适应半径) + 近水/洼地 + 多尺度保持
-    let mut candidate = vec![false; n];
-    let amr = adaptive_micro_relief(dem, valid, &geometry.local_width_m, shape)?;
-    let relief_micro = amr.relief_m;
+    // 自适应微起伏(米制层, 逐像元选层); L 因图幅截断缺失时以
+    // 2*R0 兜底(坡面宽度的一阶估计), 保证微起伏场覆盖全部有效像元
+    let width_for_micro: Vec<f32> = (0..n)
+        .map(|i| {
+            if geometry.local_width_m[i].is_finite() {
+                geometry.local_width_m[i]
+            } else {
+                2.0 * pyramid.characteristic_scale_m[i]
+            }
+        })
+        .collect();
+    let amr = adaptive_micro_relief(dem, valid, &width_for_micro, shape)?;
+
+    // >=2000m 层 DEV/H(闭合分支负地形判据)
+    let (dev_2000, h_2000) = {
+        let layer = pyramid
+            .layers
+            .iter()
+            .find(|l| l.radius_m >= 2000.0)
+            .unwrap_or(pyramid.layers.last().unwrap());
+        (layer.deviation_m.clone(), layer.relief_m.clone())
+    };
+
+    // ---------- 双分支候选 ----------
+    let mut closed_candidate = vec![false; n];
+    let mut open_candidate = vec![false; n];
     for i in 0..n {
-        if !valid[i] || !morph.lower[i].is_finite() {
+        if !valid[i] {
             continue;
         }
-        if morph.lower[i] <= morph.upper[i] {
-            continue;
-        }
-        let q = geometry.q_hydro[i];
+        let q = q_fused_coarse[i];
         if !q.is_finite() || q >= 0.45 {
             continue;
         }
         let h_star = pyramid.characteristic_relief_m[i].max(0.0);
-        let _l = geometry.local_width_m[i];
-        let slope_limit = SLOPE_LIMITS[subclass_index(dem[i], h_star)] * tendency_factor;
-        if morph.slope_deg[i] > slope_limit {
+        let subclass = SLOPE_LIMITS[subclass_index(dem[i], h_star)] * tendency_factor;
+        let slope_i = native_slope_p90_coarse
+            .get(i)
+            .copied()
+            .unwrap_or(f32::INFINITY);
+        if slope_i > subclass {
             continue;
         }
-        let h_micro_max = (0.03 * h_star).clamp(3.0, 12.0) * tendency_factor;
-        if !(relief_micro[i].is_finite() && relief_micro[i] <= h_micro_max) {
-            continue;
-        }
-        let hand_max = (0.02 * h_star + 2.0).clamp(5.0, 20.0) * tendency_factor;
-        let hand_i = geometry.hand_m[i];
-        let in_stream_band = hand_i.is_finite() && hand_i <= hand_max;
-        // 豁免仅授予无水文锚(链上无河网, HAND 为 NaN)的洼内像元
-        // (喀斯特型洼底); 有锚的内坡像元仍按 HAND 判据执行
-        let in_closed = closed_region[i] && !geometry.hand_m[i].is_finite();
-        if !(in_stream_band || in_closed) {
-            continue;
-        }
-        // 三连续尺度低平保持: 用逐尺度四分位距(对远处围限高地稳健)
-        let mut persist = 0usize;
-        let mut best = 0usize;
-        for layer in &pyramid.layers {
-            let iqr = layer.quartile_spread_m[i];
-            if iqr.is_finite() && iqr <= h_micro_max.max(12.0) {
-                persist += 1;
-                best = best.max(persist);
-            } else {
-                persist = 0;
+        // 多尺度低平保持: 局部半径族分离式 relief(金字塔层为抽稀
+        // 近似, 名义半径保真不足; 局部族与设计 7.1 微起伏层同源)
+        {
+            let th = (0.03 * h_star).clamp(3.0, 12.0).max(4.0) * tendency_factor;
+            let mut persist = 0usize;
+            let mut best_p = 0usize;
+            for radius in [25.0f64, 50.0, 100.0, 200.0] {
+                let r_px = ((radius / res).round() as usize).max(1);
+                let layer = crate::filter::focal_relief(dem, w, h, 2 * r_px + 1);
+                if layer[i].is_finite() && layer[i] <= th {
+                    persist += 1;
+                    best_p = best_p.max(persist);
+                } else {
+                    persist = 0;
+                }
+            }
+            if best_p < 3 {
+                continue;
             }
         }
-        if best < 3 && !(in_closed && best >= 1) {
-            continue;
+        // ---- 闭合分支: 深洼汇流区或多尺度显著负地形 + DEV_2000 ----
+        let neg_multi =
+            dev_2000[i].is_finite() && dev_2000[i] <= -10.0f32.max(0.08 * h_2000[i]);
+        if (closed_region[i] || neg_multi)
+            && amr.relief_m[i].is_finite()
+            && amr.relief_m[i] <= (0.03 * h_star).clamp(3.0, 12.0) * tendency_factor
+        {
+            closed_candidate[i] = true;
         }
-        candidate[i] = true;
+        // ---- 开放分支: 河网邻近带 + HAND 上限 ----
+        let dv = geometry.distance_to_valley_m[i];
+        let l = geometry.local_width_m[i];
+        let dv_max = if l.is_finite() {
+            (0.15 * l).clamp(100.0, 500.0)
+        } else {
+            300.0
+        };
+        let hand_max = (0.015 * h_star + 2.0).clamp(3.0, 10.0) * tendency_factor;
+        if dv.is_finite()
+            && dv <= dv_max
+            && geometry.hand_m[i].is_finite()
+            && geometry.hand_m[i] <= hand_max
+            && amr.relief_m[i].is_finite()
+            && amr.relief_m[i] <= (0.025 * h_star + 3.0).clamp(4.0, 12.0) * tendency_factor
+        {
+            open_candidate[i] = true;
+        }
     }
 
-    // 2) 对象组成: 受脊约束的 8 邻域连通组件(设计 7.4/本轮 Task 8)——
-    // subcatchment/reach 只约束桥接, 不定义对象身份; 同 reach 下
-    // 空间不连通的低地必须是两个对象
+    // ---------- 对象形成(分支独立连通) ----------
     let mut objects: Vec<BasinObject> = Vec::new();
     let mut components: Vec<Vec<usize>> = Vec::new();
-    let outside: Vec<bool> = (0..n).map(|i| valid[i] && !candidate[i]).collect();
+    let mut branches: Vec<BasinBranch> = Vec::new();
+    let outside: Vec<bool> = (0..n)
+        .map(|i| valid[i] && !closed_candidate[i] && !open_candidate[i])
+        .collect();
     let (_src, dist_edge) = edt_with_index(&outside, w, h);
     let reach = &hydro.reaches.contributing_reach_id;
-    // 桥接半径: clip(0.03*中位 L, 25, 100) m
     let mut widths: Vec<f32> = geometry
         .local_width_m
         .iter()
@@ -384,43 +444,52 @@ pub fn detect_basins(
         .filter(|v| v.is_finite() && *v > 0.0)
         .collect();
     widths.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let med_l_global = if widths.is_empty() { 500.0 } else { widths[widths.len() / 2] };
+    let med_l_global = if widths.is_empty() {
+        500.0
+    } else {
+        widths[widths.len() / 2]
+    };
     let bridge_m = (0.03 * med_l_global as f64).clamp(25.0, 100.0);
-    let (obj_lab, obj_count) =
-        connected_objects_constrained(&candidate, &units.ridge_mask, reach, valid, shape, bridge_m);
-    for cid in 1..=obj_count as usize {
-        let comp: Vec<usize> = (0..n).filter(|&i| obj_lab[i] as usize == cid).collect();
-        // 桥接像元不计入候选对象(仅用于连通), 过滤回纯候选
-        let comp: Vec<usize> = comp.into_iter().filter(|&i| candidate[i]).collect();
-        if comp.is_empty() {
-            continue;
+    let mut object_id = vec![0u32; n];
+    let mut next_obj = 0u32;
+    for (branch, cand) in [
+        (BasinBranch::Closed, &closed_candidate),
+        (BasinBranch::OpenValley, &open_candidate),
+    ] {
+        let (lab, ncomp) =
+            connected_objects_constrained(cand, &units.ridge_mask, reach, valid, shape, bridge_m);
+        for cid in 1..=ncomp as usize {
+            let comp: Vec<usize> = (0..n)
+                .filter(|&i| lab[i] as usize == cid && cand[i])
+                .collect();
+            if comp.is_empty() {
+                continue;
+            }
+            next_obj += 1;
+            for &i in &comp {
+                object_id[i] = next_obj;
+            }
+            components.push(comp);
+            branches.push(branch);
         }
-        components.push(comp);
     }
-    let lab = obj_lab.clone();
+
+    // ---------- 对象特征与验收 ----------
     for (k, comp) in components.iter().enumerate() {
-        if comp.is_empty() {
-            continue;
-        }
+        let branch = branches[k];
         let area_m2 = comp.len() as f64 * cell_area;
-        // 宽度分布: 组件内到边界的 EDT
-        let mut widths: Vec<f32> = Vec::with_capacity(comp.len());
+        let mut widths_px: Vec<f32> = Vec::with_capacity(comp.len());
         let mut max_width = 0f32;
         for &i in comp {
             let w_i = 2.0 * dist_edge[i] * res as f32;
-            widths.push(w_i);
+            widths_px.push(w_i);
             if w_i > max_width {
                 max_width = w_i;
             }
         }
-        widths.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let median_width = widths[widths.len() / 2];
+        widths_px.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median_width = widths_px[widths_px.len() / 2];
         let med_l = median_l_for(comp, geometry);
-        let inner_med = {
-            let mut zs: Vec<f32> = comp.iter().map(|&i| dem[i]).collect();
-            zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            zs[zs.len() / 2]
-        };
         let mut hs: Vec<f32> = comp
             .iter()
             .map(|&i| pyramid.characteristic_relief_m[i])
@@ -428,105 +497,16 @@ pub fn detect_basins(
             .collect();
         hs.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let med_h = if hs.is_empty() { 50.0 } else { hs[hs.len() / 2] };
-        let required_surround = 10.0f32.max(0.05 * med_h);
-        // 方向围限剖面: 16 方向从等效半径向外扫描 ring 半径,
-        // 统计剖面最大高差达标的方向占比(环带统计会被候选域
-        // 形状稀释, 方向剖面才表达"周围存在围限高地"的语义)
-        let ring_radius = (0.15 * med_l).clamp(150.0, 500.0);
-        let cx_f = comp.iter().map(|&i| (i % w) as f64).sum::<f64>() / comp.len() as f64;
-        let cy_f = comp.iter().map(|&i| (i / w) as f64).sum::<f64>() / comp.len() as f64;
-        let r_eq_m = area_m2.sqrt().max(res);
-        let r_start_px = (r_eq_m / res).ceil() as i64;
-        // 扫描距离取 2*ring: 保证围限高地在近邻搜索范围内
-        let r_end_px = ((r_eq_m + 2.0 * ring_radius as f64) / res).ceil() as i64;
-        let sample_z = |fx: f64, fy: f64| -> f32 {
-            let x0 = fx.floor() as isize;
-            let y0 = fy.floor() as isize;
-            let g = |xx: isize, yy: isize| -> f32 {
-                if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
-                    f32::NAN
-                } else {
-                    dem[(yy as usize) * w + xx as usize]
-                }
-            };
-            let z00 = g(x0, y0);
-            let z10 = g(x0 + 1, y0);
-            let z01 = g(x0, y0 + 1);
-            let z11 = g(x0 + 1, y0 + 1);
-            let gx = fx - x0 as f64;
-            let gy = fy - y0 as f64;
-            let v = z00 as f64 * (1.0 - gx) * (1.0 - gy)
-                + z10 as f64 * gx * (1.0 - gy)
-                + z01 as f64 * (1.0 - gx) * gy
-                + z11 as f64 * gx * gy;
-            if v.is_finite() { v as f32 } else { f32::NAN }
-        };
-        let mut dir_rises: Vec<f32> = Vec::new();
-        for d in 0..16 {
-            let ang = d as f64 * std::f64::consts::FRAC_PI_8;
-            let (dx, dy) = (ang.cos(), ang.sin());
-            let mut max_z = f32::NEG_INFINITY;
-            for s in r_start_px..=r_end_px {
-                let z = sample_z(
-                    cx_f + dx * s as f64,
-                    cy_f + dy * s as f64,
-                );
-                if z.is_finite() && z > max_z {
-                    max_z = z;
-                }
-            }
-            if max_z.is_finite() {
-                dir_rises.push(max_z - inner_med);
-            }
-        }
-        dir_rises.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let hit_ratio = if dir_rises.is_empty() {
-            0.0
-        } else {
-            dir_rises
-                .iter()
-                .filter(|&&r| r >= required_surround)
-                .count() as f64
-                / dir_rises.len() as f64
-        };
-        let surround_rise = dir_rises.last().copied().unwrap_or(0.0);
-        let surround_ok = hit_ratio >= 0.6;
-        // 水文连通(规格 8.3/11.4): 对象含河网像元, 或任一像元的 HAND
-        // 有限(HAND 有限 <=> 其 D8 链上存在河网锚, 即水文连通); persist
-        // 隔离带可能使河网不在候选域内, 邻接与 HAND 链两种路径都接受
-        let stream_connected = comp.iter().any(|&i| {
-            hydro.stream_level[i] > 0
-                || geometry.hand_m[i].is_finite() || {
-                let x = (i % w) as i64;
-                let y = (i / w) as i64;
-                ([(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)])
-                    .iter()
-                    .any(|&(dx, dy)| {
-                        let nx = x + dx;
-                        let ny = y + dy;
-                        nx >= 0
-                            && ny >= 0
-                            && nx < w as i64
-                            && ny < h as i64
-                            && hydro.stream_level[(ny as usize) * w + nx as usize] > 0
-                    })
-            }
-        });
-        let closed_depression = comp.iter().any(|&i| closed_region[i]);
-        let id = k as u32 + 1;
-        // 对象判据(米制阈值一次生成)
-        let w_min = (0.12 * med_l).clamp(150.0, 500.0);
+        let w_min = (0.08 * med_l).clamp(100.0, 350.0);
         let a_min = cfg
             .min_area_m2
-            .max((0.015 * med_l as f64 * med_l as f64).clamp(50_000.0, 500_000.0));
+            .max((0.005 * med_l as f64 * med_l as f64).clamp(25_000.0, 200_000.0));
         let h_inner_max = (0.08 * med_h).clamp(10.0, 30.0);
-        let has_core = max_width >= w_min && median_width >= 0.5 * w_min;
-        // 内部起伏在宽度核心区计算(核心代表盆底平坦部分,
-        // 全候选域会混入坡脚过渡带高值)
+        // 内部起伏(宽度核心区)
         let inner_relief = {
             let mut zs: Vec<f32> = comp
                 .iter()
-                .filter(|&&i| dist_edge[i] * 2.0 >= w_min)
+                .filter(|&&i| dist_edge[i] * 2.0 * res as f32 >= w_min)
                 .map(|&i| dem[i])
                 .collect();
             if zs.is_empty() {
@@ -537,13 +517,178 @@ pub fn detect_basins(
                     - zs[(zs.len() as f32 * 0.05) as usize % zs.len()]
             }
         };
-        let accepted = area_m2 >= a_min
-            && has_core
-            && inner_relief <= h_inner_max
-            && surround_ok
-            && (stream_connected || closed_depression);
+        let inner_med = {
+            let mut zs: Vec<f32> = comp.iter().map(|&i| dem[i]).collect();
+            zs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            zs[zs.len() / 2]
+        };
+        let required_surround = 10.0f32.max(0.05 * med_h);
+        // 水文连通(HAND 链 + 河网邻接)
+        let stream_connected = comp.iter().any(|&i| {
+            hydro.stream_level[i] > 0
+                || geometry.hand_m[i].is_finite()
+                || {
+                    let x = (i % w) as i64;
+                    let y = (i / w) as i64;
+                    ([(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)])
+                        .iter()
+                        .any(|&(dx, dy)| {
+                            let nx = x + dx;
+                            let ny = y + dy;
+                            nx >= 0
+                                && ny >= 0
+                                && nx < w as i64
+                                && ny < h as i64
+                                && hydro.stream_level[(ny as usize) * w + nx as usize] > 0
+                        })
+                }
+        });
+        let closed_depression = comp.iter().any(|&i| closed_region[i]);
+        // ---- 分支围限/出口判据 ----
+        let mut rejection_flags = 0u16;
+        #[allow(unused_assignments)]
+        let mut surround_rise = 0.0f32;
+        match branch {
+            BasinBranch::Closed => {
+                let cx_f =
+                    comp.iter().map(|&i| (i % w) as f64).sum::<f64>() / comp.len() as f64;
+                let cy_f =
+                    comp.iter().map(|&i| (i / w) as f64).sum::<f64>() / comp.len() as f64;
+                let r_eq_m = area_m2.sqrt().max(res);
+                let r_start_px = (r_eq_m / res).ceil() as i64;
+                let ring = (0.15 * med_l).clamp(150.0, 500.0);
+                let r_end_px = ((r_eq_m + 2.0 * ring as f64) / res).ceil() as i64;
+                let mut hit = 0usize;
+                let mut total_dirs = 0usize;
+                for d in 0..16 {
+                    let ang = d as f64 * std::f64::consts::FRAC_PI_8;
+                    let (dx, dy) = (ang.cos(), ang.sin());
+                    let mut max_z = f32::NEG_INFINITY;
+                    for st in r_start_px..=r_end_px {
+                        let z = sample_z_at(dem, w, h, cx_f + dx * st as f64, cy_f + dy * st as f64);
+                        if z.is_finite() && z > max_z {
+                            max_z = z;
+                        }
+                    }
+                    if max_z.is_finite() {
+                        total_dirs += 1;
+                        if max_z - inner_med >= required_surround {
+                            hit += 1;
+                        }
+                    }
+                }
+                surround_rise = required_surround;
+                let enclosed = total_dirs > 0 && hit * 10 >= total_dirs * 6;
+                // 消歧: 有排水河网锚(hand 有限比例过半)且无深洼证据的
+                // 低地是开放谷而非闭合盆——填充表面上 flow 恒通, 出口
+                // 不可判据; 用排水证据区分(设计 7.2/7.3 分支语义)
+                let hand_finite = comp
+                    .iter()
+                    .filter(|&&i| geometry.hand_m[i].is_finite())
+                    .count();
+                let open_evidence =
+                    !closed_depression && hand_finite * 2 > comp.len();
+                if !((enclosed || closed_depression) && !open_evidence) {
+                    rejection_flags |= REJECT_ENCLOSURE;
+                }
+            }
+            BasinBranch::OpenValley => {
+                // 横向双侧抬升 + 纵向出口; 在对象前/中/后三个代表点
+                // 采样, 且每组点同时尝试 flow 垂直对与平行对(flow 方向
+                // 在纵横坡平局时退化, 谷横剖面抬升物理上>=纵剖面)
+                // 剖面长度: 设计 clip(0.15L,150,500), 且不少于对象
+                // 自身宽度(L 因图幅截断缺失时兜底, 上限仍守 500m)
+                let prof_m = ((0.15 * med_l).clamp(150.0, 500.0) as f64)
+                    .max((max_width as f64).clamp(150.0, 500.0));
+                let prof_len = prof_m / res;
+                let mut best_pair = [0.0f32; 2];
+                for &center in [
+                    comp[comp.len() / 4],
+                    comp[comp.len() / 2],
+                    comp[comp.len() * 3 / 4],
+                ]
+                .iter()
+                {
+                    let fx = (center % w) as i64;
+                    let fy = (center / w) as i64;
+                    let t = hydro.flow_to[center] as usize;
+                    let (fdx, fdy) = if t < n && t != center {
+                        let (tx, ty) = ((t % w) as i64 - fx, (t / w) as i64 - fy);
+                        let m = (tx * tx + ty * ty).max(1) as f64;
+                        (tx as f64 / m.sqrt(), ty as f64 / m.sqrt())
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    for (px, py) in [(-fdy, fdx), (fdx, fdy), (1.0, 0.0), (0.0, 1.0)] {
+                        let mut rise = [0.0f32; 2];
+                        for (side, r_out) in rise.iter_mut().enumerate() {
+                            let sgn = if side == 0 { 1.0 } else { -1.0 };
+                            let mut max_z = f32::NEG_INFINITY;
+                            let mut rr = 2.0f64;
+                            while rr <= prof_len {
+                                let z = sample_z_at(
+                                    dem,
+                                    w,
+                                    h,
+                                    fx as f64 + sgn * px * rr,
+                                    fy as f64 + sgn * py * rr,
+                                );
+                                if z.is_finite() && z > max_z {
+                                    max_z = z;
+                                }
+                                rr += 1.0;
+                            }
+                            *r_out = max_z - dem[center];
+                        }
+                        if rise[0].min(rise[1]) > best_pair[0].min(best_pair[1]) {
+                            best_pair = rise;
+                        }
+                    }
+                }
+                surround_rise = best_pair[0].min(best_pair[1]);
+                if !(best_pair[0] >= required_surround && best_pair[1] >= required_surround) {
+                    rejection_flags |= REJECT_ENCLOSURE;
+                }
+                let center = comp[comp.len() / 2];
+                let mut outlet = false;
+                let mut cur = center;
+                let mut steps = 0usize;
+                loop {
+                    let t2 = hydro.flow_to[cur] as usize;
+                    if t2 >= n || t2 == cur {
+                        outlet = true;
+                        break;
+                    }
+                    if object_id[t2] == 0 && dem[t2] < dem[cur] {
+                        outlet = true;
+                        break;
+                    }
+                    cur = t2;
+                    steps += 1;
+                    if steps > 4 * n {
+                        break;
+                    }
+                }
+                if !outlet {
+                    rejection_flags |= REJECT_HYDROLOGY;
+                }
+                if !stream_connected {
+                    rejection_flags |= REJECT_HYDROLOGY;
+                }
+            }
+        }
+        if area_m2 < a_min {
+            rejection_flags |= REJECT_AREA;
+        }
+        if !(max_width >= w_min && median_width >= 0.5 * w_min) {
+            rejection_flags |= REJECT_WIDTH;
+        }
+        if inner_relief > h_inner_max {
+            rejection_flags |= REJECT_INNER_RELIEF;
+        }
+        let accepted = rejection_flags == 0;
         objects.push(BasinObject {
-            id,
+            id: (k + 1) as u32,
             area_m2,
             max_width_m: max_width,
             median_width_m: median_width,
@@ -551,11 +696,13 @@ pub fn detect_basins(
             surround_rise_m: surround_rise,
             stream_connected,
             closed_depression,
+            branch,
+            rejection_flags,
             accepted,
         });
     }
 
-    // 3) 核心与受约束重建: 接受对象从宽度核心在原候选组件内 geodesic 扩展
+    // ---------- 核心与受约束重建 ----------
     let mut core = vec![false; n];
     let mut mask = vec![false; n];
     for (k, obj) in objects.iter().enumerate() {
@@ -563,7 +710,8 @@ pub fn detect_basins(
             continue;
         }
         let comp = &components[k];
-        let w_min = (0.12 * median_l_for(comp, geometry)).clamp(150.0, 500.0);
+        let med_l = median_l_for(comp, geometry);
+        let w_min = (0.08 * med_l).clamp(100.0, 350.0);
         let mut obj_core = Vec::new();
         for &i in comp {
             if dist_edge[i] * 2.0 * res as f32 >= w_min {
@@ -575,7 +723,8 @@ pub fn detect_basins(
         if obj_core.is_empty() {
             continue;
         }
-        let mut stack = obj_core.clone();
+        let obj_lab_val = object_id[comp[0]];
+        let mut stack = obj_core;
         while let Some(i) = stack.pop() {
             let x = (i % w) as i64;
             let y = (i / w) as i64;
@@ -595,7 +744,7 @@ pub fn detect_basins(
                     continue;
                 }
                 let j = (ny as usize) * w + nx as usize;
-                if candidate[j] && lab[j] as usize == k && !mask[j] {
+                if object_id[j] == obj_lab_val && !mask[j] {
                     mask[j] = true;
                     stack.push(j);
                 }
@@ -606,10 +755,131 @@ pub fn detect_basins(
     }
 
     Ok(BasinResult {
-        candidate,
+        candidate: closed_candidate
+            .iter()
+            .zip(open_candidate.iter())
+            .map(|(&a, &b)| a || b)
+            .collect(),
         core,
         mask,
         objects,
-        object_id: obj_lab,
+        object_id,
+        closed_candidate,
+        open_valley_candidate: open_candidate,
     })
+}
+
+/// 双线性采样(对象剖面用)
+fn sample_z_at(dem: &[f32], w: usize, h: usize, fx: f64, fy: f64) -> f32 {
+    let x0 = fx.floor() as isize;
+    let y0 = fy.floor() as isize;
+    let g = |xx: isize, yy: isize| -> f32 {
+        if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
+            f32::NAN
+        } else {
+            dem[(yy as usize) * w + xx as usize]
+        }
+    };
+    let z00 = g(x0, y0);
+    let z10 = g(x0 + 1, y0);
+    let z01 = g(x0, y0 + 1);
+    let z11 = g(x0 + 1, y0 + 1);
+    let gx = fx - x0 as f64;
+    let gy = fy - y0 as f64;
+    let v = z00 as f64 * (1.0 - gx) * (1.0 - gy)
+        + z10 as f64 * gx * (1.0 - gy)
+        + z01 as f64 * (1.0 - gx) * gy
+        + z11 as f64 * gx * gy;
+    if v.is_finite() { v as f32 } else { f32::NAN }
+}
+
+/// 原生盆地边界重建: 上采样接受核心, 在原生候选网格内 geodesic 重建
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_basin_native(
+    coarse: &BasinResult,
+    coarse_shape: RasterShape,
+    q_fused: &[f32],
+    fine: &crate::fine_position::FinePositionEvidence,
+    ridge_native: &[bool],
+    valid: &[bool],
+    native_shape: RasterShape,
+) -> Result<Vec<bool>> {
+    let nw = native_shape.width;
+    let nh = native_shape.height;
+    let n = nw * nh;
+    let cw = coarse_shape.width;
+    let mut native_mask = vec![false; n];
+    let mut seeds: Vec<usize> = Vec::new();
+    for cy in 0..coarse_shape.height {
+        for cx in 0..cw {
+            let ci = cy * cw + cx;
+            if !coarse.core[ci] {
+                continue;
+            }
+            let oid = coarse.object_id[ci];
+            let accepted = coarse
+                .objects
+                .get((oid as usize).saturating_sub(1))
+                .map(|o| o.accepted)
+                .unwrap_or(false);
+            if !accepted {
+                continue;
+            }
+            let nx = (((cx as f64 + 0.5) * coarse_shape.resolution_m
+                / native_shape.resolution_m)
+                .floor() as usize)
+                .min(nw - 1);
+            let ny = (((cy as f64 + 0.5) * coarse_shape.resolution_m
+                / native_shape.resolution_m)
+                .floor() as usize)
+                .min(nh - 1);
+            let ni = ny * nw + nx;
+            if valid[ni] {
+                seeds.push(ni);
+            }
+        }
+    }
+    if seeds.is_empty() {
+        return Ok(native_mask);
+    }
+    let eligible = |i: usize| -> bool {
+        valid[i]
+            && !ridge_native[i]
+            && q_fused[i].is_finite()
+            && q_fused[i] < 0.45
+            && !(fine.normalized_tpi[i].is_finite() && fine.normalized_tpi[i] >= 0.50)
+    };
+    let mut stack = Vec::new();
+    for &s in &seeds {
+        if eligible(s) {
+            native_mask[s] = true;
+            stack.push(s);
+        }
+    }
+    while let Some(i) = stack.pop() {
+        let x = (i % nw) as i64;
+        let y = (i / nw) as i64;
+        for (dx, dy) in [
+            (-1i64, 0i64),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+        ] {
+            let nx = x + dx;
+            let ny = y + dy;
+            if nx < 0 || ny < 0 || nx >= nw as i64 || ny >= nh as i64 {
+                continue;
+            }
+            let j = (ny as usize) * nw + nx as usize;
+            if !native_mask[j] && eligible(j) {
+                native_mask[j] = true;
+                stack.push(j);
+            }
+        }
+    }
+    Ok(native_mask)
 }

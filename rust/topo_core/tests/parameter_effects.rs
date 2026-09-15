@@ -119,20 +119,9 @@ fn basin_tendency_monotone_relaxes_candidates() {
     let (dem, shape) = common::broad_basin(401, 401, 10.0);
     let (ctx, ridges, units, geom, morph) = full_chain(dem, shape.width as u32, shape.height as u32, shape.resolution_m);
     let cand = |t: BasinTendency| -> usize {
-        detect_basins(
-            &ctx.coarse,
-            &ctx.valid,
-            ctx.shape,
-            &ctx.hydro,
-            &units,
-            &geom,
-            &ctx.pyramid,
-            &morph,
-            &BasinConfig { tendency: t, min_area_m2: 66_666.67 },
-        )
-        .unwrap()
-        .candidate
-        .iter()
+        detect_basins_with_tendency(&ctx, &units, &geom, &morph, t)
+            .candidate
+            .iter()
         .filter(|&&b| b)
         .count()
     };
@@ -147,22 +136,11 @@ fn raising_min_area_monotone() {
     let (dem, shape) = common::broad_basin(401, 401, 10.0);
     let (ctx, ridges, units, geom, morph) = full_chain(dem, shape.width as u32, shape.height as u32, shape.resolution_m);
     let acc = |min_area: f64| -> usize {
-        detect_basins(
-            &ctx.coarse,
-            &ctx.valid,
-            ctx.shape,
-            &ctx.hydro,
-            &units,
-            &geom,
-            &ctx.pyramid,
-            &morph,
-            &BasinConfig { tendency: BasinTendency::Standard, min_area_m2: min_area },
-        )
-        .unwrap()
-        .mask
-        .iter()
-        .filter(|&&b| b)
-        .count()
+        detect_basins_stub(&ctx, &units, &geom, &morph, min_area)
+            .mask
+            .iter()
+            .filter(|&&b| b)
+            .count()
     };
     let a1 = acc(66_666.67);
     let a2 = acc(5.0e7);
@@ -367,4 +345,98 @@ fn write_diagnostics_changes_files_only() {
         !dir.join("no_diag").join("diagnostics").exists(),
         "关闭诊断不应产出 diagnostics 目录"
     );
+}
+
+fn detect_basins_stub(
+    ctx: &common::Context,
+    units: &topo_core::slope_unit::SlopeUnits,
+    geom: &topo_core::slope_unit::SlopeGeometry,
+    morph: &topo_core::geomorphon::MorphEvidence,
+    min_area: f64,
+) -> topo_core::basin::BasinResult {
+    let n = ctx.coarse.len();
+    let fine_stub = topo_core::fine_position::FinePositionEvidence {
+        normalized_tpi: vec![f32::NAN; n],
+        q_fine: vec![f32::NAN; n],
+        slope_deg: morph.slope_deg.clone(),
+        selected_radius_m: vec![f32::NAN; n],
+        fine_form: morph.form.clone(),
+        strong_upper: vec![false; n],
+        strong_lower: vec![false; n],
+    };
+    let fused = topo_core::slope_position::classify_fused_positions(
+        topo_core::slope_position::FusedPositionInput {
+            q_hydro: &geom.q_hydro,
+            q_unit: &geom.q_unit,
+            fine: &fine_stub,
+            valid: &ctx.valid,
+        },
+    )
+    .unwrap();
+    let slope_stub = topo_core::terrain::slope_horn_degrees(
+        &ctx.coarse,
+        ctx.shape.width,
+        ctx.shape.height,
+        ctx.shape.resolution_m,
+    );
+    detect_basins(
+        &ctx.coarse,
+        &ctx.valid,
+        ctx.shape,
+        &ctx.hydro,
+        units,
+        geom,
+        &ctx.pyramid,
+        &fused.q_fused,
+        &slope_stub,
+        &BasinConfig { tendency: topo_core::pipeline::BasinTendency::Standard, min_area_m2: min_area },
+    )
+    .unwrap()
+}
+
+fn detect_basins_with_tendency(
+    ctx: &common::Context,
+    units: &topo_core::slope_unit::SlopeUnits,
+    geom: &topo_core::slope_unit::SlopeGeometry,
+    morph: &topo_core::geomorphon::MorphEvidence,
+    t: BasinTendency,
+) -> topo_core::basin::BasinResult {
+    let n = ctx.coarse.len();
+    let fine_stub = topo_core::fine_position::FinePositionEvidence {
+        normalized_tpi: vec![f32::NAN; n],
+        q_fine: vec![f32::NAN; n],
+        slope_deg: morph.slope_deg.clone(),
+        selected_radius_m: vec![f32::NAN; n],
+        fine_form: morph.form.clone(),
+        strong_upper: vec![false; n],
+        strong_lower: vec![false; n],
+    };
+    let fused = topo_core::slope_position::classify_fused_positions(
+        topo_core::slope_position::FusedPositionInput {
+            q_hydro: &geom.q_hydro,
+            q_unit: &geom.q_unit,
+            fine: &fine_stub,
+            valid: &ctx.valid,
+        },
+    )
+    .unwrap();
+    let slope_stub = topo_core::terrain::slope_horn_degrees(
+        &ctx.coarse,
+        ctx.shape.width,
+        ctx.shape.height,
+        ctx.shape.resolution_m,
+    );
+    detect_basins(
+        &ctx.coarse,
+        &ctx.valid,
+        ctx.shape,
+        &ctx.hydro,
+        units,
+        geom,
+        &ctx.pyramid,
+        &fused.q_fused,
+        &slope_stub,
+        &BasinConfig { tendency: t, min_area_m2: 66_666.67 },
+    )
+    .unwrap()
 }

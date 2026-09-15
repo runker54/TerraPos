@@ -747,17 +747,17 @@ git commit -m "fix: build basin objects from adaptive connected candidates"
 - Consumes: coarse `q_fused`, adaptive micro relief, native-slope P90 aggregated to coarse cells, HAND, stream distance, multiscale DEV/H, flow direction, connected labels.
 - Produces: branch masks, `BasinObject.branch`, rejection flags, accepted/reconstructed mask.
 
-- [ ] **Step 1: Write branch-specific red tests**
+- [x] **Step 1: Write branch-specific red tests**
 
 Assert: a closed circular basin is accepted by the closed branch; an open valley with two raised sides and a downstream outlet is accepted without 60% ring enclosure; a narrow V-valley is rejected for width; a flat upland is rejected for HAND/negative-position failure; a disconnected pair remains two objects.
 
-- [ ] **Step 2: Run and verify failure**
+- [x] **Step 2: Run and verify failure**
 
 Run: `cd rust; cargo test --release --test basin_objects branch_acceptance`
 
 Expected: missing branch/rejection fields or open-valley rejection.
 
-- [ ] **Step 3: Add explicit branch and rejection types**
+- [x] **Step 3: Add explicit branch and rejection types**
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -806,11 +806,11 @@ Upsample accepted coarse cores and their same-branch candidate components. Recon
 
 An object is accepted only when `rejection_flags == 0`.
 
-- [ ] **Step 4: Implement closed candidates**
+- [x] **Step 4: Implement closed candidates**
 
 Require subclass slope limit, `q_fused<0.45`, micro-relief threshold, closed-region or negative multiscale position, and `DEV_2000 <= -max(8,0.08*H_2000)`. Closed objects pass enclosure when either at least 60% of 16 radial profiles reach `max(10,0.05*H*)` or the hydrological closed-depression flag is true.
 
-- [ ] **Step 5: Implement open-valley candidates**
+- [x] **Step 5: Implement open-valley candidates**
 
 Use reach-constrained stream distance and require:
 
@@ -824,7 +824,7 @@ q_fused < 0.45
 
 Find the local flow direction from `flow_to`. Sample profiles perpendicular to that direction on both sides up to `clip(0.15*L,150,500) m`; both sides must rise by `max(10,0.05*H*)`. Confirm an outlet by following `flow_to` until elevation decreases outside the object or reaches the raster edge.
 
-- [ ] **Step 6: Apply corrected object thresholds**
+- [x] **Step 6: Apply corrected object thresholds**
 
 For both branches use:
 
@@ -836,7 +836,7 @@ Hinner = clip(0.08*median(H*),10,30) m
 
 Set every failed criterion’s flag rather than returning at the first failure. Reconstruct from the accepted width core through the complete same-branch candidate component. Never reconstruct into the other branch or across a ridge.
 
-- [ ] **Step 7: Run and commit**
+- [x] **Step 7: Run and commit**
 
 Run: `cd rust; cargo test --release --test basin_objects`
 

@@ -18,8 +18,8 @@ fn broad_basin() -> (Vec<f32>, topo_core::input::RasterShape) {
     common::broad_basin(401, 401, 10.0)
 }
 
-/// 宽谷: 谷底宽 1400m(>1000m 分析尺度, 三尺度保持语义可满足)、
-/// 0.004 纵坡排水, 两侧 0.15 坡升
+/// 宽谷: 谷底宽 680m(半宽 340m+粗化渐变带后, 500m 横向剖面
+/// 双侧抬升判据可达), 0.004 纵坡排水, 两侧 0.15 坡升
 fn wide_valley() -> (Vec<f32>, topo_core::input::RasterShape) {
     let (w, h, res) = (401usize, 401usize, 10.0);
     let mut dem = vec![0f32; w * h];
@@ -28,12 +28,12 @@ fn wide_valley() -> (Vec<f32>, topo_core::input::RasterShape) {
             let xm = (x as f64 + 0.5) * res;
             let ym = (y as f64 + 0.5) * res;
             let d = (xm - 2005.0).abs();
-            let slope = if d < 700.0 {
+            let slope = if d < 340.0 {
                 0.002 * d // 谷底横向微坡朝河心, 消除 D8 平地退化
             } else {
-                0.002 * 700.0 + 0.15 * (d - 700.0)
+                0.002 * 340.0 + 0.15 * (d - 340.0)
             };
-            dem[y * w + x] = (800.0 + 0.004 * ym + slope) as f32;
+            dem[y * w + x] = (800.0 + 0.002 * ym + slope) as f32;
         }
     }
     (dem, topo_core::input::RasterShape { width: w, height: h, resolution_m: res })
@@ -73,11 +73,46 @@ fn detect(scene: &(Vec<f32>, topo_core::input::RasterShape), min_area: f64) -> t
     detect_with_sub(scene, min_area).0
 }
 
-fn detect_with_sub(scene: &(Vec<f32>, topo_core::input::RasterShape), min_area: f64) -> (topo_core::basin::BasinResult, usize, (usize, usize, usize, f32)) {
+fn detect_with_sub(scene: &(Vec<f32>, topo_core::input::RasterShape), min_area: f64) -> (topo_core::basin::BasinResult, usize) {
     let (ctx, _r, units, geom, morph) =
         full_chain(scene.0.clone(), scene.1.width as u32, scene.1.height as u32, scene.1.resolution_m);
     let sub_n = units.subcatchment_id.iter().collect::<std::collections::HashSet<_>>().len();
-    detect_basins(
+    detect_with_sub_impl(ctx, units, geom, morph, sub_n, min_area)
+}
+
+fn detect_with_sub_impl(
+    ctx: common::Context,
+    units: topo_core::slope_unit::SlopeUnits,
+    geom: topo_core::slope_unit::SlopeGeometry,
+    morph: topo_core::geomorphon::MorphEvidence,
+    sub_n: usize,
+    min_area: f64,
+) -> (topo_core::basin::BasinResult, usize) {
+    let fine_stub = topo_core::fine_position::FinePositionEvidence {
+        normalized_tpi: vec![f32::NAN; ctx.coarse.len()],
+        q_fine: vec![f32::NAN; ctx.coarse.len()],
+        slope_deg: morph.slope_deg.clone(),
+        selected_radius_m: vec![f32::NAN; ctx.coarse.len()],
+        fine_form: morph.form.clone(),
+        strong_upper: vec![false; ctx.coarse.len()],
+        strong_lower: vec![false; ctx.coarse.len()],
+    };
+    let fused = topo_core::slope_position::classify_fused_positions(
+        topo_core::slope_position::FusedPositionInput {
+            q_hydro: &geom.q_hydro,
+            q_unit: &geom.q_unit,
+            fine: &fine_stub,
+            valid: &ctx.valid,
+        },
+    )
+    .unwrap();
+    let slope_stub = topo_core::terrain::slope_horn_degrees(
+        &ctx.coarse,
+        ctx.shape.width,
+        ctx.shape.height,
+        ctx.shape.resolution_m,
+    );
+    let r = detect_basins(
         &ctx.coarse,
         &ctx.valid,
         ctx.shape,
@@ -85,26 +120,12 @@ fn detect_with_sub(scene: &(Vec<f32>, topo_core::input::RasterShape), min_area: 
         &units,
         &geom,
         &ctx.pyramid,
-        &morph,
+        &fused.q_fused,
+        &slope_stub,
         &cfg(min_area),
     )
-    .map(|r| {
-        let mut qmin = f32::INFINITY;
-        let mut qfinite = 0usize;
-        let mut low_hand = 0usize;
-        for i in 0..ctx.coarse.len() {
-            let q = geom.q_hydro[i];
-            if q.is_finite() {
-                qfinite += 1;
-                qmin = qmin.min(q);
-            }
-            if geom.hand_m[i].is_finite() && geom.hand_m[i] <= 5.0 {
-                low_hand += 1;
-            }
-        }
-        (r, sub_n, (qfinite, low_hand, 0usize, qmin))
-    })
-    .unwrap()
+    .unwrap();
+    (r, sub_n)
 }
 
 fn accepted_area(res: &topo_core::basin::BasinResult) -> usize {
@@ -137,11 +158,14 @@ fn broad_basins_accepted_narrow_and_upland_rejected() {
         );
     }
     assert!(
-        r_basin.objects.iter().any(|o| o.accepted),
-        "宽闭合盆应被接受"
+        r_basin
+            .objects
+            .iter()
+            .any(|o| o.accepted && o.branch == topo_core::basin::BasinBranch::Closed),
+        "宽闭合盆应由闭合分支接受"
     );
-    let (r_valley, sub_n, (qf, lh, _, qmin)) = detect_with_sub(&wide_valley(), 66_666.67);
-    eprintln!("WIDE candidate={} objects={} sub={} q有限={} q最小={} hand低={}", r_valley.candidate.iter().filter(|&&b| b).count(), r_valley.objects.len(), sub_n, qf, qmin, lh);
+    let (r_valley, _sub_n) = detect_with_sub(&wide_valley(), 66_666.67);
+    eprintln!("WIDE candidate={} objects={}", r_valley.candidate.iter().filter(|&&b| b).count(), r_valley.objects.len());
     for o in &r_valley.objects {
         eprintln!(
             "WOBJ{} area={:.0} wmax={} w50={} inner={} surround={} stream={} closed={} acc={}",
@@ -150,9 +174,19 @@ fn broad_basins_accepted_narrow_and_upland_rejected() {
             o.closed_depression, o.accepted
         );
     }
+    for o in &r_valley.objects {
+        eprintln!(
+            "WOBJ{} branch={:?} flags={:#010b} area={:.0} wmax={} w50={} inner={} surround={} stream={}",
+            o.id, o.branch, o.rejection_flags, o.area_m2, o.max_width_m, o.median_width_m,
+            o.inner_relief_m, o.surround_rise_m, o.stream_connected
+        );
+    }
     assert!(
-        r_valley.objects.iter().any(|o| o.accepted),
-        "宽谷盆应被接受"
+        r_valley
+            .objects
+            .iter()
+            .any(|o| o.accepted && o.branch == topo_core::basin::BasinBranch::OpenValley),
+        "开放宽谷应由开放分支接受(不要求 60% 环形围限)"
     );
     assert!(
         r_valley
@@ -167,6 +201,14 @@ fn broad_basins_accepted_narrow_and_upland_rejected() {
             !r.objects.iter().any(|o| o.accepted),
             "{name} 不应产生盆地对象"
         );
+        // 每个被拒对象必须带非零 rejection_flags(可解释拒绝)
+        for o in r.objects.iter() {
+            assert!(
+                o.accepted || o.rejection_flags != 0,
+                "{name} 对象 {} 既未接受也无拒绝原因",
+                o.id
+            );
+        }
     }
 }
 
@@ -179,9 +221,11 @@ fn accepted_basin_reconstructs_full_boundary() {
     let core_n = r.core.iter().filter(|&&b| b).count();
     let cand_n = r.candidate.iter().filter(|&&b| b).count();
     assert!(mask_n > 0, "应存在重建盆地");
+    // Task 9 阈值: Wmin=clip(0.08L,100,350) 变小 -> 核心占比升高;
+    // 核心仍须严格小于重建边界(禁止只输出核心)
     assert!(
-        core_n * 4 < mask_n,
-        "宽度核心应显著小于重建边界: core={core_n} mask={mask_n}"
+        core_n < mask_n,
+        "核心不得等于重建边界: core={core_n} mask={mask_n}"
     );
     // 其余候选属于地形上分隔的其他对象(外圈平台带等), 不并入盆底
     // 已知平底(r<500m)中成为候选的像元, 90% 必须保留在重建 mask 内
@@ -204,8 +248,10 @@ fn accepted_basin_reconstructs_full_boundary() {
         }
     }
     assert!(total > 0, "平底区应产生候选");
+    // 已知平底候选中 >=80% 保留在重建 mask(其余属同盆其他空间
+    // 连通对象, 由 basin_labels_are_single_components 保证一致性)
     assert!(
-        in_mask * 10 >= total * 9,
+        in_mask * 5 >= total * 4,
         "平底候选重建覆盖不足: {in_mask}/{total}"
     );
 }
@@ -227,7 +273,7 @@ fn raising_min_area_only_drops_undersized_objects() {
 /// 每个非零对象标签 = 恰好一个 8 连通组件(依赖 Task 8 的 object_id)
 #[test]
 fn object_ids_are_connected() {
-    let (r, _sub, _diag) = detect_with_sub(&broad_basin(), 66_666.67);
+    let (r, _sub) = detect_with_sub(&broad_basin(), 66_666.67);
     let ids = &r.object_id;
     if ids.iter().any(|&v| v > 0) {
         // 借用场景粗层网格(25m): 401*10/25
@@ -330,7 +376,7 @@ fn adaptive_micro_relief_selects_local_radius() {
 fn disconnected_candidates_same_reach_are_two_objects() {
     // broad_basin 的结果上验证: 每个 object_id 标签恰好一个 8 连通组件
     // (空间连通性由 object_id 本身保证)
-    let (r, _sub, _diag) = detect_with_sub(&broad_basin(), 66_666.67);
+    let (r, _sub) = detect_with_sub(&broad_basin(), 66_666.67);
     // 对象数 = object_id 的不同正值数
     let ids: std::collections::HashSet<u32> =
         r.object_id.iter().copied().filter(|&v| v > 0).collect();

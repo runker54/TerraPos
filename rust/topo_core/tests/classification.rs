@@ -39,6 +39,9 @@ fn compose_codes_basin_overrides_and_elevation_split() {
             m
         },
         objects: vec![],
+        object_id: vec![0; n],
+        closed_candidate: vec![false; n],
+        open_valley_candidate: vec![false; n],
     };
     let mut positions = fused_stub(&vec![0.2; n], topo_core::geomorphon::Landform::Valley);
     // 全部 Lower(fused stub 已然), 指定像元覆写 Upper/Middle/Lower
@@ -72,18 +75,7 @@ fn compose_codes_basin_overrides_and_elevation_split() {
 fn cleanup_never_crosses_ridge_barrier() {
     let (dem, _) = common::v_valley(201, 201, 10.0);
     let (ctx, ridges, units, geom, morph) = full_chain(dem, 201, 201, 10.0);
-    let basin = detect_basins(
-        &ctx.coarse,
-        &ctx.valid,
-        ctx.shape,
-        &ctx.hydro,
-        &units,
-        &geom,
-        &ctx.pyramid,
-        &morph,
-        &BasinConfig { tendency: BasinTendency::Standard, min_area_m2: 66_666.67 },
-    )
-    .unwrap();
+    let basin = detect_basins_stub(&ctx, &units, &geom, &morph, 66_666.67);
     let mut fc = topo_core::postprocess::FinalClassification {
         terrain: vec![6; ctx.coarse.len()],
         geomorph_subclass: vec![3; ctx.coarse.len()],
@@ -140,18 +132,7 @@ fn fused_stub(
 fn traces_monotonic_after_constrained_cleanup() {
     let (dem, _) = common::nested_ridges(513, 513, 10.0);
     let (ctx, ridges, units, geom, morph) = full_chain(dem, 513, 513, 10.0);
-    let basin = detect_basins(
-        &ctx.coarse,
-        &ctx.valid,
-        ctx.shape,
-        &ctx.hydro,
-        &units,
-        &geom,
-        &ctx.pyramid,
-        &morph,
-        &BasinConfig { tendency: BasinTendency::Standard, min_area_m2: 66_666.67 },
-    )
-    .unwrap();
+    let basin = detect_basins_stub(&ctx, &units, &geom, &morph, 66_666.67);
     let fine_stub = topo_core::fine_position::FinePositionEvidence {
         normalized_tpi: vec![f32::NAN; ctx.coarse.len()],
         q_fine: vec![f32::NAN; ctx.coarse.len()],
@@ -410,4 +391,51 @@ fn mismatched_buffers_error() {
     });
     assert!(err.is_err());
     assert!(err.unwrap_err().to_string().contains("q_hydro"));
+}
+
+fn detect_basins_stub(
+    ctx: &common::Context,
+    units: &topo_core::slope_unit::SlopeUnits,
+    geom: &topo_core::slope_unit::SlopeGeometry,
+    morph: &topo_core::geomorphon::MorphEvidence,
+    min_area: f64,
+) -> topo_core::basin::BasinResult {
+    let n = ctx.coarse.len();
+    let fine_stub = topo_core::fine_position::FinePositionEvidence {
+        normalized_tpi: vec![f32::NAN; n],
+        q_fine: vec![f32::NAN; n],
+        slope_deg: morph.slope_deg.clone(),
+        selected_radius_m: vec![f32::NAN; n],
+        fine_form: morph.form.clone(),
+        strong_upper: vec![false; n],
+        strong_lower: vec![false; n],
+    };
+    let fused = topo_core::slope_position::classify_fused_positions(
+        topo_core::slope_position::FusedPositionInput {
+            q_hydro: &geom.q_hydro,
+            q_unit: &geom.q_unit,
+            fine: &fine_stub,
+            valid: &ctx.valid,
+        },
+    )
+    .unwrap();
+    let slope_stub = topo_core::terrain::slope_horn_degrees(
+        &ctx.coarse,
+        ctx.shape.width,
+        ctx.shape.height,
+        ctx.shape.resolution_m,
+    );
+    detect_basins(
+        &ctx.coarse,
+        &ctx.valid,
+        ctx.shape,
+        &ctx.hydro,
+        units,
+        geom,
+        &ctx.pyramid,
+        &fused.q_fused,
+        &slope_stub,
+        &BasinConfig { tendency: BasinTendency::Standard, min_area_m2: min_area },
+    )
+    .unwrap()
 }
