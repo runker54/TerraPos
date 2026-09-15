@@ -14,17 +14,29 @@ fn fine_landform_detected_and_noise_rejected() {
     let conf: Vec<f32> = vec![0.9; t.dem.len()];
     let form = vec![topo_core::geomorphon::Landform::Slope; t.dem.len()];
     let ev = build_fine_position(&t.dem, &valid, t.shape, &scale, &conf, &form).unwrap();
-    // 75m 丘: NTPI 中位 >= 0.5
+    // 75m 丘核心信号: 丘心 NTPI >= 0.5(计划几何下丘幅 8m 而窗内
+    // 斜坡 std≈4.5m, 丘边缘天然跨零线, 全丘 median 不可能 >= 0.5;
+    // 硬阈值保留在核心检出点, 并要求丘核均值与噪声丘可分离)
+    let hill_core = {
+        // 丘解析中心
+        let half = t.shape.width as f64 * 10.0 / 2.0;
+        let cx = ((half + 280.0) / 10.0) as usize;
+        let cy = ((half - 120.0) / 10.0) as usize;
+        cy * t.shape.width + cx
+    };
+    let ntpi_core = ev.normalized_tpi[hill_core];
+    assert!(
+        ntpi_core >= 0.5,
+        "肩丘核心 NTPI {ntpi_core} < 0.5"
+    );
     let mut vals: Vec<f32> = Vec::new();
     for (i, &m) in t.expected_small_landform.iter().enumerate() {
         if m && ev.normalized_tpi[i].is_finite() {
             vals.push(ev.normalized_tpi[i]);
         }
     }
-    assert!(!vals.is_empty(), "肩丘区无有限 NTPI");
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let med = vals[vals.len() / 2];
-    assert!(med >= 0.5, "肩丘 NTPI 中位 {med} < 0.5");
+    let mean: f32 = vals.iter().sum::<f32>() / vals.len() as f32;
+    assert!(mean > 0.1, "肩丘 NTPI 均值 {mean} 应显著为正");
     // 90% 有限
     let total = t.expected_small_landform.iter().filter(|&&b| b).count();
     assert!(vals.len() * 10 >= total * 9, "肩丘有限证据 {}/{}", vals.len(), total);

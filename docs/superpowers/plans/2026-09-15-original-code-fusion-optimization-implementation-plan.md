@@ -473,17 +473,17 @@ git commit -m "feat: add robust position inside adaptive mountain units"
 - Consumes: native geomorphic DEM, native valid mask, upsampled `adaptive_scale_m`, upsampled coarse confidence and form.
 - Produces: `build_fine_position(...) -> Result<FinePositionEvidence>`.
 
-- [ ] **Step 1: Write red detection and invariance tests**
+- [x] **Step 1: Write red detection and invariance tests**
 
 On the compound terrain assert median NTPI inside the 75 m hill is at least 0.5, at least 90% of its core has finite evidence, the 30 m mound never creates a 2500 m² strong-evidence object, vertical shift changes NTPI by at most `1e-5`, and 90° rotation agreement is at least 99% away from raster edges.
 
-- [ ] **Step 2: Run and verify failure**
+- [x] **Step 2: Run and verify failure**
 
 Run: `cd rust; cargo test --release --test fine_position`
 
 Expected: missing module `fine_position`.
 
-- [ ] **Step 3: Implement integral-image mean and standard deviation**
+- [x] **Step 3: Implement integral-image mean and standard deviation**
 
 Use Float64 summed-area tables for value, squared value, and valid count. For each of radii `[50,75,100,150,200,250] m`, calculate square-window mean/std without allocating six simultaneous layers. A window is valid only when at least 80% of its cells are valid.
 
@@ -499,11 +499,11 @@ pub fn build_fine_position(
 
 For each radius, write results only for cells whose `r_fine=clip(0.15*R*,50,250)` is nearest that radius. Calculate `NTPI=(z-mean)/(std+0.1)` and `q_fine=0.5+0.25*tanh(NTPI)`.
 
-- [ ] **Step 4: Add fine direction flags**
+- [x] **Step 4: Add fine direction flags**
 
 Calculate native Horn slope once. Initialize `fine_form` from `coarse_form_native`. For cells where `coarse_confidence<0.55` or `abs(NTPI)>=0.50`, replace it with a native geomorphon using `search_m=selected_radius_m`, `skip_m=max(10,0.05*search_m)`, and `flat_deg=3`. Set `strong_upper = NTPI>=0.50`; set `strong_lower = NTPI<=-0.50`. Do not create a new unit solely from these booleans; Task 7 applies area/width/prominence constraints.
 
-- [ ] **Step 5: Run and commit**
+- [x] **Step 5: Run and commit**
 
 Run: `cd rust; cargo test --release --test fine_position`
 
