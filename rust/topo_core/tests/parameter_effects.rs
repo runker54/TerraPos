@@ -244,7 +244,7 @@ fn low_relief_threshold_changes_relative_position() {
             .filter(|v| v.is_finite())
             .map(|v| v as f64)
             .sum();
-        let cnt = geom.relative_position.iter().filter(|v| v.is_finite()).count();
+        let cnt = geom.q_hydro.iter().filter(|v| v.is_finite()).count();
         if cnt == 0 { 0.0 } else { (s / cnt as f64) as f32 }
     };
     let a = mean_q(5.0);

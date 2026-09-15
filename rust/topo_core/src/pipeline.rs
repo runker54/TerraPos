@@ -309,7 +309,7 @@ pub fn run_arrays(
     // ---- 8 隶属度 ----
     say(64.0, "隶属", "模糊上/中/下隶属度...")?;
     // q 场 3x3 中值平滑: 抑制锚点切换造成的椒盐反转(空间一致性)
-    let mut q_smoothed = geom.relative_position.clone();
+    let mut q_smoothed = geom.q_hydro.clone();
     {
         let mut buf = q_smoothed.clone();
         for y in 1..ch - 1 {
@@ -319,8 +319,8 @@ pub fn run_arrays(
                 for dy in -1i64..=1 {
                     for dx in -1i64..=1 {
                         let j = (y as i64 + dy) as usize * cw + (x as i64 + dx) as usize;
-                        if coarse_valid[j] && geom.relative_position[j].is_finite() {
-                            nbr.push(geom.relative_position[j]);
+                        if coarse_valid[j] && geom.q_hydro[j].is_finite() {
+                            nbr.push(geom.q_hydro[j]);
                         }
                     }
                 }
@@ -417,7 +417,7 @@ pub fn run_arrays(
         slope_unit: units.unit_id.clone(),
         adaptive_scale_m: geom.adaptive_scale_m.clone(),
         hand_m: geom.hand_m.clone(),
-        relative_position: geom.relative_position.clone(),
+        relative_position: geom.q_hydro.clone(),
         slope_position_raw: raw_pos,
         basin_candidate: basin.candidate.iter().map(|&b| b as u8).collect(),
         basin_core: basin.core.iter().map(|&b| b as u8).collect(),

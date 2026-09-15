@@ -192,7 +192,7 @@ pub fn detect_basins(
         if morph.lower[i] <= morph.upper[i] {
             continue;
         }
-        let q = geometry.relative_position[i];
+        let q = geometry.q_hydro[i];
         if !q.is_finite() || q >= 0.45 {
             continue;
         }

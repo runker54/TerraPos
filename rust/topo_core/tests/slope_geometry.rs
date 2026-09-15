@@ -209,11 +209,11 @@ fn constrained_distance_never_crosses_ridge() {
                 "脊像元 {i} dr 应为 0"
             );
         }
-        if geom.relative_position[i].is_finite() {
+        if geom.q_hydro[i].is_finite() {
             assert!(
-                (0.0..=1.0).contains(&geom.relative_position[i]),
+                (0.0..=1.0).contains(&geom.q_hydro[i]),
                 "q 越界: {}",
-                geom.relative_position[i]
+                geom.q_hydro[i]
             );
         }
         let l = geom.local_width_m[i];
@@ -265,14 +265,14 @@ fn relative_position_weights_low_relief_horizontally() {
         let mut err = 0f64;
         let mut n = 0usize;
         let mut w_acc = 0f64;
-        for i in 0..geom.relative_position.len() {
+        for i in 0..geom.q_hydro.len() {
             let (qd, qz) = (geom.q_distance[i], geom.q_elevation[i]);
-            if qd.is_finite() && qz.is_finite() && geom.relative_position[i].is_finite() {
+            if qd.is_finite() && qz.is_finite() && geom.q_hydro[i].is_finite() {
                 let h_star = ctx.pyramid.characteristic_relief_m[i];
                 let w = 0.45f32
                     + (0.75f32 - 0.45) * ((20.0 - h_star) / 20.0).clamp(0.0, 1.0);
                 let expect = (w * qd + (1.0 - w) * qz).clamp(0.0, 1.0);
-                err += (expect - geom.relative_position[i]).abs() as f64;
+                err += (expect - geom.q_hydro[i]).abs() as f64;
                 w_acc += w as f64;
                 n += 1;
             }
@@ -419,4 +419,71 @@ fn slope_units_expose_mountain_products() {
     let units = build_slope_units(&ctx.coarse, &ctx.valid, &ctx.hydro, &ridges, &ctx.pyramid).unwrap();
     assert_eq!(units.mountain_unit_id.len(), ctx.coarse.len());
     assert_eq!(units.peak_seed.len(), ctx.coarse.len());
+}
+
+// ---------------- Task 4: 稳健单元位置 ----------------
+
+use topo_core::slope_unit::robust_unit_position;
+
+/// P10 近 0 / P90 近 1 / 尖峰不压缩主体坡面 / 垂直平移不变 / 值域 [0,1]
+#[test]
+fn robust_unit_position_quantiles_and_spike() {
+    // 8x8 单单元: 线性坡 + 一个 90m 尖峰
+    let (w, h) = (8usize, 8usize);
+    let n = w * h;
+    let mut dem = vec![0f32; n];
+    for y in 0..h {
+        for x in 0..w {
+            dem[y * w + x] = (100.0 + 6.0 * y as f32 + 2.0 * x as f32).max(0.0);
+        }
+    }
+    dem[7 * w + 7] += 90.0; // 尖峰
+    let valid = vec![true; n];
+    let unit = vec![1u32; n];
+    let q = robust_unit_position(&dem, &valid, &unit).unwrap();
+    // 最低点近 0, 最高(除尖峰)近 1
+    assert!(q[0] < 0.05, "P10 映射 {} 应近 0", q[0]);
+    assert!(q[7 * w + 6] > 0.9, "近顶部 {} 应近 1", q[7 * w + 6]);
+    // 尖峰自身=1; 主体坡面不被压缩(中位点 > 0.8*0.5 范围)
+    let mid = q[3 * w + 3];
+    assert!(
+        (0.3..=0.7).contains(&mid),
+        "中位点 {mid} 应在中段(P10/P90 稳健)"
+    );
+    // 垂直平移不变
+    let shifted: Vec<f32> = dem.iter().map(|v| v + 123.0).collect();
+    let q2 = robust_unit_position(&shifted, &valid, &unit).unwrap();
+    for (a, b) in q.iter().zip(q2.iter()) {
+        assert!((a - b).abs() < 1e-4, "平移改变 q_unit: {a} vs {b}");
+    }
+    // 值域
+    for &v in &q {
+        assert!((0.0..=1.0).contains(&v), "q_unit 越界 {v}");
+    }
+}
+
+/// SlopeGeometry 暴露 q_hydro/q_unit(原 relative_position 更名)
+#[test]
+fn slope_geometry_exposes_q_hydro_and_q_unit() {
+    // 周期脊谷场景(脊线在图幅内部, 锚点齐全); v_valley 的脊在图幅
+    // 边缘被截断, 不作为字段暴露性测试场景
+    let (ctx, _r, units, geom, _m) = common::full_chain(
+        common::nested_ridges(201, 201, 10.0).0,
+        201,
+        201,
+        10.0,
+    );
+    let _ = units;
+    let n = ctx.coarse.len();
+    assert_eq!(geom.q_hydro.len(), n);
+    assert_eq!(geom.q_unit.len(), n);
+    let finite_qh = geom.q_hydro.iter().filter(|v| v.is_finite()).count();
+    let finite_qu = geom.q_unit.iter().filter(|v| v.is_finite()).count();
+    assert!(finite_qh > 0, "q_hydro 无有限值"); // v_valley 粗层屏障占比高, 有限率场景相关
+    assert!(finite_qu > n / 3, "q_unit 有限值过少");
+    for &v in geom.q_hydro.iter().chain(geom.q_unit.iter()) {
+        if v.is_finite() {
+            assert!((0.0..=1.0).contains(&v), "q 越界 {v}");
+        }
+    }
 }

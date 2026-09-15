@@ -10,8 +10,6 @@ use crate::geomorphon::Landform;
 use crate::hydro::HydroModel;
 use crate::input::RasterShape;
 use crate::scale::ScalePyramid;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 
 /// 脊线模型产品(粗层网格)
 #[derive(Debug, Clone)]
@@ -53,59 +51,10 @@ pub fn build_ridges(
         }
     }
 
-    // 1) 河网链标注: 河网连通体(8 连通)为一条链 —— 网状/辫状河带
-    // 属同一排水系统, 按流向继承会在横带上退化为每像元一链
-    let mut chain_of = vec![0u32; n];
-    let mut next_chain = 1u32;
-    {
-        let mut stack: Vec<usize> = Vec::new();
-        for s0 in 0..n {
-            if !stream[s0] || chain_of[s0] != 0 {
-                continue;
-            }
-            let c = next_chain;
-            next_chain += 1;
-            chain_of[s0] = c;
-            stack.push(s0);
-            while let Some(i) = stack.pop() {
-                for j in reverse_neighbours(i, w, h) {
-                    if stream[j] && chain_of[j] == 0 {
-                        chain_of[j] = c;
-                        stack.push(j);
-                    }
-                }
-            }
-        }
-    }
-
-    // 2) 子流域竞争泛洪: 河链像元为多源种子, 反向 BFS 就近归属
-    let mut sub = vec![0u32; n];
-    let mut queue: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new(); // (层级, idx)
-    for i in 0..n {
-        if stream[i] && chain_of[i] != 0 {
-            sub[i] = chain_of[i];
-            queue.push(Reverse((0, i as u32)));
-        }
-    }
-    let mut level = vec![u32::MAX; n];
-    while let Some(Reverse((lv, i))) = queue.pop() {
-        let i = i as usize;
-        if lv > level[i] {
-            continue;
-        }
-        for j in reverse_neighbours(i, w, h) {
-            if !valid[j] || hydro.flow_to[j] != i as u32 {
-                continue;
-            }
-            if sub[j] == 0 {
-                sub[j] = sub[i];
-                level[j] = lv + 1;
-                queue.push(Reverse((lv + 1, j as u32)));
-            }
-        }
-    }
-    // 未被任何链汇流覆盖的有效像元(洼地内流等)直接归最近链, 无则 0
-    // (其边界由空缺边缘自然形成)
+    // 1) 子流域 = reach 贡献区(设计 5.1): 河网在汇流节点处分段,
+    // 上游像元沿 flow_to 继承首个 reach; 相邻不同 reach 的贡献区
+    // 接触处构成主分水证据(替代"整棵连通树一个链"的旧逻辑)
+    let sub = hydro.reaches.contributing_reach_id.clone();
 
     // 3) 主分水候选: 相异标识的接触面对(双侧标记);
     // 排除细河网近旁(<=2 粗像元)像元——河网离散化会在谷旁制造伪边界
@@ -113,7 +62,12 @@ pub fn build_ridges(
     {
         let (_, dist_stream) = edt_with_index(&hydro.streams[0], w, h);
         for i in 0..n {
-            if !valid[i] || stream[i] || sub[i] == 0 || dist_stream[i] <= 2.0 {
+            if !valid[i]
+                || stream[i]
+                || sub[i] == 0
+                || hydro.reaches.node_mask[i]
+                || dist_stream[i] <= 2.0
+            {
                 continue;
             }
             // 分水线必然局部高于邻域(NDEV>0): 平行流的算法伪接触
@@ -126,6 +80,7 @@ pub fn build_ridges(
                     && !stream[j]
                     && sub[j] != 0
                     && sub[j] != sub[i]
+                    && !hydro.reaches.node_mask[j]
                     && dist_stream[j] > 2.0
                     && ndev_at(pyramid, pyramid.characteristic_scale_m[j], j) > 0.0
                 {

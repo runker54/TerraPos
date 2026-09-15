@@ -223,7 +223,7 @@ fn traces_monotonic_after_constrained_cleanup() {
     )
     .unwrap();
     let positions =
-        topo_core::slope_position::classify_slope_positions(&geom.relative_position, &morph, &ctx.valid)
+        topo_core::slope_position::classify_slope_positions(&geom.q_hydro, &morph, &ctx.valid)
             .unwrap();
     let mut fc = compose_codes(&ctx.coarse, &ctx.valid, &basin, &positions, 500.0).unwrap();
     constrained_cleanup(&mut fc, &positions, &units, &geom, &basin, ctx.shape, 1.0).unwrap();

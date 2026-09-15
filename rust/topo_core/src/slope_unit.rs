@@ -283,10 +283,12 @@ pub struct SlopeGeometry {
     pub adaptive_scale_m: Vec<f32>,
     /// 流向关联 HAND(米)
     pub hand_m: Vec<f32>,
-    /// qd / qz / 融合位置量 q
+    /// qd / qz / 水文融合位置量 q_hydro(原 relative_position 更名)
     pub q_distance: Vec<f32>,
     pub q_elevation: Vec<f32>,
-    pub relative_position: Vec<f32>,
+    pub q_hydro: Vec<f32>,
+    /// 山体单元内稳健相对高程(P10-P90)
+    pub q_unit: Vec<f32>,
     /// 锚点缺失或单元不闭合(消费方据此降低置信度)
     pub low_confidence: Vec<bool>,
     pub shape: RasterShape,
@@ -372,6 +374,55 @@ fn constrained_dijkstra(
     (dist, anchor)
 }
 
+/// 排序数组线性插值分位数(不用模索引)
+fn quantile(sorted: &[f32], p: f64) -> f32 {
+    if sorted.is_empty() {
+        return f32::NAN;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = p * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let t = (pos - lo as f64) as f32;
+    sorted[lo] * (1.0 - t) + sorted[hi] * t
+}
+
+/// 单元内稳健相对高程: q = clip((z - P10) / (P90 - P10 + 0.1), 0, 1)。
+/// 分位数不受单元绝对极值支配(异常峰谷只影响自身像元)。
+pub fn robust_unit_position(
+    dem: &[f32],
+    valid: &[bool],
+    unit_id: &[u32],
+) -> Result<Vec<f32>> {
+    let max_id = unit_id.iter().copied().max().unwrap_or(0) as usize;
+    let mut values: Vec<Vec<f32>> = vec![Vec::new(); max_id + 1];
+    for i in 0..dem.len() {
+        if valid[i] && unit_id[i] > 0 {
+            values[unit_id[i] as usize].push(dem[i]);
+        }
+    }
+    let mut bounds = vec![(f32::NAN, f32::NAN); max_id + 1];
+    for (id, z) in values.iter_mut().enumerate().skip(1) {
+        if !z.is_empty() {
+            z.sort_by(|a, b| a.total_cmp(b));
+            bounds[id] = (quantile(z, 0.10), quantile(z, 0.90));
+        }
+    }
+    Ok((0..dem.len())
+        .map(|i| {
+            let id = unit_id[i] as usize;
+            let (lo, hi) = bounds.get(id).copied().unwrap_or((f32::NAN, f32::NAN));
+            if valid[i] && id > 0 && hi > lo {
+                ((dem[i] - lo) / (hi - lo + 0.1)).clamp(0.0, 1.0)
+            } else {
+                f32::NAN
+            }
+        })
+        .collect())
+}
+
 /// 计算约束几何: 逐河网等级 Dijkstra -> L_k -> 等级选择 -> R* -> 相对位置 q。
 pub fn build_slope_geometry(
     dem: &[f32],
@@ -382,6 +433,7 @@ pub fn build_slope_geometry(
     low_relief_m: f32,
 ) -> Result<SlopeGeometry> {
     let n = units.shape.width * units.shape.height;
+    let q_unit = robust_unit_position(dem, valid, &units.unit_id)?;
     // 脊距离与锚(一次)
     let (dr, ranchor) = constrained_dijkstra(&units.ridge_mask, units, valid);
     // 逐等级谷距离与锚
@@ -395,6 +447,7 @@ pub fn build_slope_geometry(
 
     let data_max = dem.iter().copied().fold(f32::MIN, f32::max);
     let mut geom = SlopeGeometry {
+        q_unit,
         valley_anchor: va_k[0].clone(),
         ridge_anchor: ranchor,
         distance_to_valley_m: dv_k[0].clone(),
@@ -404,7 +457,8 @@ pub fn build_slope_geometry(
         hand_m: vec![f32::NAN; n],
         q_distance: vec![f32::NAN; n],
         q_elevation: vec![f32::NAN; n],
-        relative_position: vec![f32::NAN; n],
+        q_hydro: vec![f32::NAN; n],
+
         low_confidence: vec![false; n],
         shape: units.shape,
     };
@@ -500,7 +554,7 @@ pub fn build_slope_geometry(
             (false, true) => qz,
             (false, false) => f32::NAN,
         };
-        geom.relative_position[i] = q;
+        geom.q_hydro[i] = q;
     }
     Ok(geom)
 }

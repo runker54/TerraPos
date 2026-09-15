@@ -404,17 +404,17 @@ git commit -m "fix: split oversized slopes with adaptive mountain watersheds"
 - Consumes: final `SlopeUnits.unit_id`, DEM, current hydrological anchors/distances.
 - Produces: `robust_unit_position(...) -> Result<Vec<f32>>`, `SlopeGeometry.q_hydro`, `SlopeGeometry.q_unit`.
 
-- [ ] **Step 1: Write failing robust-position tests**
+- [x] **Step 1: Write failing robust-position tests**
 
 Add a unit with one extreme summit spike. Assert P10 maps near 0, P90 near 1, the spike does not compress the remaining slope below 0.8, a vertical offset changes no values, and every finite output lies in `[0,1]`.
 
-- [ ] **Step 2: Run and verify failure**
+- [x] **Step 2: Run and verify failure**
 
 Run: `cd rust; cargo test --release --test slope_geometry robust_unit_position`
 
 Expected: unresolved function.
 
-- [ ] **Step 3: Implement one-pass per-unit quantiles**
+- [x] **Step 3: Implement one-pass per-unit quantiles**
 
 ```rust
 pub fn robust_unit_position(
@@ -442,11 +442,11 @@ pub fn robust_unit_position(
 
 Define `quantile` in the same module as linear interpolation between adjacent sorted values; do not use modulo indexing.
 
-- [ ] **Step 4: Rename and expose position fields**
+- [x] **Step 4: Rename and expose position fields**
 
 Rename the old `relative_position` calculation to `q_hydro`. Store `q_unit` from the function above. Keep `q_distance` and `q_elevation` for internal diagnostics. Delete all old callers of `relative_position`; do not add an alias.
 
-- [ ] **Step 5: Run and commit**
+- [x] **Step 5: Run and commit**
 
 Run: `cd rust; cargo test --release --test slope_geometry`
 
