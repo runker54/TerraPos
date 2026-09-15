@@ -96,13 +96,19 @@ pub fn build_fine_position(
     };
     for (k, &radius) in FINE_RADII_M.iter().enumerate() {
         let r = ((radius / shape.resolution_m).round() as i64).max(1);
-        let (mut best_layer, mut best_dist) = (vec![f32::NAN; n], vec![0f64; n]);
         for y in 0..h {
             let y0 = y.saturating_sub(r as usize);
             let y1 = (y + r as usize).min(h - 1);
             for x in 0..w {
                 let i = y * w + x;
                 if nearest[i] != k as u8 || !valid[i] || !dem[i].is_finite() {
+                    continue;
+                }
+                // 图幅边缘的截断窗不对称, NTPI 失真: 距边不足所选
+                // 半径的像元无完整窗 -> 无细证据(融合退两源)
+                if (y as i64) < r || (h as i64 - 1 - y as i64) < r
+                    || (x as i64) < r || (w as i64 - 1 - x as i64) < r
+                {
                     continue;
                 }
                 let x0 = x.saturating_sub(r as usize);
@@ -119,11 +125,8 @@ pub fn build_fine_position(
                 let std = var.sqrt();
                 normalized_tpi[i] = ((dem[i] as f64 - m) / (std + 0.1)) as f32;
                 selected_radius_m[i] = radius as f32;
-                best_layer[i] = normalized_tpi[i];
-                best_dist[i] = 0.0;
             }
         }
-        let _ = (best_layer, best_dist);
     }
     let q_fine: Vec<f32> = normalized_tpi
         .iter()

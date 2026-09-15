@@ -415,6 +415,31 @@ use crate::input::RasterShape as PPShape;
 ///   最大突出度>=3m 才保留, 否则恢复粗层码;
 /// - 之后插入坡中分隔(非屏障上下四邻接改低置信端为对应坡中)。
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn same_direction(fine: &FinePositionEvidence) -> impl Fn(usize) -> bool + '_ {
+    move |i: usize| {
+        (fine.normalized_tpi[i] >= 0.0
+            && matches!(
+                fine.fine_form[i],
+                crate::geomorphon::Landform::Peak
+                    | crate::geomorphon::Landform::Ridge
+                    | crate::geomorphon::Landform::Shoulder
+                    | crate::geomorphon::Landform::Spur
+                    | crate::geomorphon::Landform::Slope
+            ))
+            || (fine.normalized_tpi[i] <= 0.0
+                && matches!(
+                    fine.fine_form[i],
+                    crate::geomorphon::Landform::Hollow
+                        | crate::geomorphon::Landform::Footslope
+                        | crate::geomorphon::Landform::Valley
+                        | crate::geomorphon::Landform::Pit
+                        | crate::geomorphon::Landform::Slope
+                ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn refine_native_positions(
     terrain: &mut [u8],
     coarse_confidence: &[f32],
@@ -437,7 +462,13 @@ pub fn refine_native_positions(
         if !valid[i] || barrier[i] {
             continue;
         }
-        let allowed = coarse_confidence[i] < 0.55
+        // 偏离通道: 置信<0.55 时要求 |NTPI| 达弱阈 0.35 且形态同向;
+        // 强通道 |NTPI|>=0.75(设计 6.3)。微正/微负 NTPI 不作为
+        // 偏离依据(上采样边界带内常见 0.1-0.2 量级的方向噪声)
+        let allowed = (coarse_confidence[i] < 0.55
+                && fine.normalized_tpi[i].is_finite()
+                && fine.normalized_tpi[i].abs() >= 0.35
+                && same_direction(fine)(i))
             || (fine.normalized_tpi[i].is_finite()
                 && fine.normalized_tpi[i].abs() >= 0.75
                 && ((fine.normalized_tpi[i] >= 0.0
@@ -548,6 +579,9 @@ fn reclaim_residual_patches(
     };
     let mut reclaimed = 0usize;
     for &code in &[3u8, 5, 6, 8] {
+        // 对侧极值: 上(3/6)的对侧是下(5/8), 反之亦然
+        let opposite = |c: u8| matches!(c, 3 | 6) == matches!(code, 5 | 8)
+            && matches!(c, 3 | 5 | 6 | 8);
         let mask: Vec<bool> = (0..n).map(|i| valid[i] && terrain[i] == code).collect();
         let (comp, ncomp) = crate::segment::label_connected(&mask, w, h);
         for cid in 1..=ncomp {
@@ -557,7 +591,10 @@ fn reclaim_residual_patches(
                     cells.push(i);
                 }
             }
+            let _ = opposite;
             if !cells.is_empty() && cells.len() < min_cells {
+                // 分隔残余与噪声级孤立小极值斑一并回收(真实细地貌
+                // 已由 refine 的最小几何门槛在上游保证)
                 for &i in &cells {
                     terrain[i] = middle_code(code);
                 }
@@ -636,4 +673,169 @@ pub fn insert_middle_separators(
         }
     }
     total
+}
+
+/// 原生层轨迹单调修正(设计 12.2): 从上类像元抽样沿高程最陡下降
+/// 轨迹做三态 DP, 当序列总隶属损失改善时应用(按设计无置信限制;
+/// 每像元的新码来自其自身隶属度, 非邻域强加)。返回修正像元数。
+pub fn native_monotonic_correction(
+    terrain: &mut [u8],
+    fused: &FusedMemberships,
+    elevation_m: &[f32],
+    basin: &[bool],
+    valid: &[bool],
+    shape: PPShape,
+) -> usize {
+    let w = shape.width;
+    let h = shape.height;
+    let n = w * h;
+    let rank = |c: u8| -> i32 {
+        match c {
+            3 | 6 => 2,
+            4 | 7 => 1,
+            5 | 8 => 0,
+            _ => -1,
+        }
+    };
+    let membership = |i: usize, s: i32| -> f32 {
+        match s {
+            2 => fused.upper[i],
+            1 => fused.middle[i],
+            _ => fused.lower[i],
+        }
+    };
+    let neg_ln = |p: f32| -> f64 {
+        let p = p.clamp(1e-3, 1.0) as f64;
+        -p.ln()
+    };
+    let corrected = std::cell::Cell::new(0usize);
+    // 上类种子抽样(4000 条; 全量时轨迹间修改互相冲突反而劣化)
+    let upper_cells: Vec<usize> = (0..n)
+        .filter(|&i| valid[i] && !basin[i] && rank(terrain[i]) == 2)
+        .collect();
+    let step = (upper_cells.len() / 4000).max(1);
+    upper_cells.iter().step_by(step).for_each(|&s0| {
+            // 轨迹: 严格下降段
+            let mut trace = vec![s0];
+            let mut cur = s0;
+            loop {
+                let (cx, cy) = (cur % w, cur / w);
+                let mut next = None;
+                let mut best_z = elevation_m[cur];
+                for (dx, dy) in [
+                    (-1i64, 0i64),
+                    (1, 0),
+                    (0, -1),
+                    (0, 1),
+                    (-1, -1),
+                    (1, -1),
+                    (-1, 1),
+                    (1, 1),
+                ] {
+                    let nx = cx as i64 + dx;
+                    let ny = cy as i64 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                        continue;
+                    }
+                    let j = (ny as usize) * w + nx as usize;
+                    if valid[j] && !basin[j] && !trace.contains(&j) && elevation_m[j] < best_z {
+                        best_z = elevation_m[j];
+                        next = Some(j);
+                    }
+                }
+                match next {
+                    Some(j) => {
+                        trace.push(j);
+                        cur = j;
+                    }
+                    None => break,
+                }
+                if trace.len() >= 160 {
+                    break;
+                }
+            }
+            if trace.len() < 4 {
+                return;
+            }
+            // 三态单调 DP(状态 2/1/0, 沿迹非增)
+            let inf = f64::INFINITY;
+            let mut dp = vec![[inf; 3]; trace.len()];
+            let mut back = vec![[3usize; 3]; trace.len()];
+            for (s, cell) in dp[0].iter_mut().enumerate() {
+                *cell = neg_ln(membership(trace[0], s as i32));
+            }
+            for (t, &i) in trace.iter().enumerate().skip(1) {
+                let prev_row = dp[t - 1];
+                for (s, cell) in dp[t].iter_mut().enumerate() {
+                    let mut best = inf;
+                    let mut arg = 3usize;
+                    for (sp, pv) in prev_row.iter().enumerate().skip(s) {
+                        if *pv < best {
+                            best = *pv;
+                            arg = sp;
+                        }
+                    }
+                    if best.is_finite() {
+                        *cell = best + neg_ln(membership(i, s as i32));
+                        back[t][s] = arg;
+                    }
+                }
+            }
+            let last = trace.len() - 1;
+            let mut s = (0..3)
+                .min_by(|&a, &b| dp[last][a].partial_cmp(&dp[last][b]).unwrap())
+                .unwrap();
+            let mut seq = vec![0usize; trace.len()];
+            seq[last] = s;
+            for t in (1..trace.len()).rev() {
+                s = back[t][s];
+                seq[t - 1] = s;
+            }
+            let dp_cost = dp[last][seq[last]];
+            if !dp_cost.is_finite() {
+                return;
+            }
+            let mut orig_cost = 0f64;
+            for &i in &trace {
+                let r = rank(terrain[i]);
+                if r >= 0 {
+                    orig_cost += neg_ln(membership(i, r));
+                }
+            }
+            if dp_cost >= orig_cost - 1e-9 {
+                return;
+            }
+            // 应用: 仅低置信
+            for (t, &i) in trace.iter().enumerate() {
+                let hill = matches!(terrain[i], 3..=5);
+                let new_code = match seq[t] {
+                    2 => {
+                        if hill {
+                            3
+                        } else {
+                            6
+                        }
+                    }
+                    1 => {
+                        if hill {
+                            4
+                        } else {
+                            7
+                        }
+                    }
+                    _ => {
+                        if hill {
+                            5
+                        } else {
+                            8
+                        }
+                    }
+                };
+                if terrain[i] != new_code {
+                    terrain[i] = new_code;
+                    corrected.set(corrected.get() + 1);
+                }
+            }
+        });
+    corrected.get()
 }

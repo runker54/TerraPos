@@ -668,10 +668,15 @@ pub fn watershed_with_barriers(
     let mut heap: BinaryHeap<Reverse<(i64, u32, u32)>> = BinaryHeap::with_capacity(1024);
     let mut next_label = 0u32;
     let mut push_seed = |i: usize, labels: &mut [u32], heap: &mut BinaryHeap<Reverse<(i64, u32, u32)>>| {
-        if valid[i] && !barrier[i] && labels[i] == 0 {
+        // 种子是 watershed marker: 允许落在屏障(峰顶常在脊线上),
+        // 仅要求有效且未标; 屏障上的种子只标记自身不泛洪(否则会
+        // 向屏障两侧泄漏把两个流域连成一个标签)
+        if valid[i] && labels[i] == 0 {
             next_label += 1;
             labels[i] = next_label;
-            heap.push(Reverse((crate::hydro::ordered(-dem[i]), next_label, i as u32)));
+            if !barrier[i] {
+                heap.push(Reverse((crate::hydro::ordered(-dem[i]), next_label, i as u32)));
+            }
         }
     };
     for &s in seeds {

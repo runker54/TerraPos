@@ -8,14 +8,16 @@
 use crate::basin::{detect_basins, BasinConfig, BasinResult};
 use crate::error::{CoreError, Result};
 use crate::geomorphon::adaptive_morphology_evidence;
+use crate::fine_position::build_fine_position;
 use crate::geotiff::{self, GeoMeta};
 use crate::hydro::{build_hydro, HydroConfig};
-use crate::input::{prepare_input, prepare_values, InputConfig, PreparedDem, RasterShape};
+use crate::input::{
+    prepare_input, prepare_values_with_valid, InputConfig, PreparedDem, RasterShape,
+};
 #[allow(unused_imports)]
 use crate::hydro::hand_to_stream;
-use crate::postprocess::{compose_codes, constrained_cleanup, FinalClassification};
 use crate::ridge::build_ridges;
-use crate::scale::{build_scale_pyramid, usable_scales, ScalePyramid};
+use crate::scale::{build_scale_pyramid, usable_scales};
 use crate::slope_position::{classify_fused_positions, FusedPositionInput, SlopePosition};
 use crate::slope_unit::{build_slope_geometry, build_slope_units};
 use rayon::prelude::*;
@@ -165,20 +167,39 @@ pub struct Outputs {
     pub stats: Vec<(u8, f64)>,
 }
 
-/// 诊断图层(粗层网格, 与上采样前的分析网格一致)
+/// 粗层诊断(25m 分析网格)
 #[derive(Debug, Clone, Default)]
-pub struct DiagnosticLayers {
+pub struct CoarseDiagnosticLayers {
     pub hydro_conditioning_depth: Vec<f32>,
     pub stream_level: Vec<u8>,
+    pub stream_reach: Vec<u32>,
     pub ridge_mask: Vec<u8>,
     pub slope_unit: Vec<u32>,
+    pub adaptive_peak_seed: Vec<u8>,
+    pub mountain_unit: Vec<u32>,
     pub adaptive_scale_m: Vec<f32>,
     pub hand_m: Vec<f32>,
-    pub relative_position: Vec<f32>,
-    pub slope_position_raw: Vec<u8>,
-    pub basin_candidate: Vec<u8>,
-    pub basin_core: Vec<u8>,
+    pub q_hydro: Vec<f32>,
+    pub q_unit: Vec<f32>,
+    pub basin_closed_candidate: Vec<u8>,
+    pub basin_open_valley_candidate: Vec<u8>,
+    pub basin_object_id: Vec<u32>,
+}
+
+/// 原生诊断(5m 网格)
+#[derive(Debug, Clone, Default)]
+pub struct NativeDiagnosticLayers {
+    pub normalized_tpi_fine: Vec<f32>,
+    pub q_fused: Vec<f32>,
+    pub slope_position_native_raw: Vec<u8>,
     pub basin_mask: Vec<u8>,
+}
+
+/// 全部诊断图层
+#[derive(Debug, Clone, Default)]
+pub struct DiagnosticLayers {
+    pub coarse: CoarseDiagnosticLayers,
+    pub native: NativeDiagnosticLayers,
 }
 
 /// 数组级管线输出(测试与编排共用)
@@ -219,7 +240,7 @@ pub fn run_arrays_for_test(
 /// 数组级管线主体
 pub fn run_arrays(
     dem: &[f32],
-    _valid: &[bool],
+    valid: &[bool],
     shape: RasterShape,
     params: &Params,
     cancelled: &AtomicBool,
@@ -237,15 +258,17 @@ pub fn run_arrays(
         Ok(())
     };
 
-    // ---- 1/2 输入与双表面 ----
-    say(5.0, "输入", "构建有效掩膜与地貌表面...")?;
-    let prepared = prepare_values(dem.to_vec(), demo_meta(shape)?, &InputConfig::default())?;
+    // ---- 1 原生 DEM 与有效掩膜 ----
+    say(4.0, "输入", "构建有效掩膜与地貌表面...")?;
+    let prepared = prepare_values_with_valid(dem.to_vec(), valid, demo_meta(shape)?, &InputConfig::default())?;
     let resolved = params.resolved_with(prepared.shape.resolution_m);
+    let native_shape = prepared.shape;
+    let nn = native_shape.width * native_shape.height;
     stage_times.push(("输入与双表面".into(), t0.elapsed().as_secs_f32()));
-
-    // ---- 3 水文 ----
     t0 = std::time::Instant::now();
-    say(12.0, "水文", "有界修正 + 嵌套河网 + HAND...")?;
+
+    // ---- 2 粗层水文与 reach 网络 ----
+    say(12.0, "水文", "有界修正 + 嵌套河网 + reach 分段...")?;
     let hcfg = HydroConfig {
         coarse_res_m: resolved.coarse_res_m,
         z_limit_m: params.advanced.hydro_z_limit_m,
@@ -255,12 +278,11 @@ pub fn run_arrays(
     let cw = hydro.shape.width;
     let ch = hydro.shape.height;
     let cn = cw * ch;
-    // 粗层表面(valid-aware 均值, 与水文网格一致)
     let (coarse, coarse_valid) = coarse_average(&prepared, resolved.coarse_res_m, cw, ch);
-    stage_times.push(("水文".into(), t0.elapsed().as_secs_f32()));
-
-    // ---- 4 金字塔 ----
+    stage_times.push(("水文与 reach".into(), t0.elapsed().as_secs_f32()));
     t0 = std::time::Instant::now();
+
+    // ---- 3 尺度金字塔与标准形态 ----
     say(24.0, "尺度", "多尺度稳健金字塔...")?;
     let pyramid = build_scale_pyramid(
         &coarse,
@@ -268,16 +290,11 @@ pub fn run_arrays(
         hydro.shape,
         params.advanced.scale_growth_threshold,
     )?;
-    stage_times.push(("尺度金字塔".into(), t0.elapsed().as_secs_f32()));
-
-    // ---- 5-6 形态层 / 脊线与单元 ----
-    t0 = std::time::Instant::now();
-    say(36.0, "形态", "尺度索引 geomorphon 形态证据...")?;
     let scales_all = usable_scales(hydro.shape);
     let scales: Vec<f64> = scales_all
         .iter()
         .copied()
-        .filter(|&s| s >= resolved.scale_min_m && s <= resolved.scale_max_m)
+        .filter(|&r| r >= resolved.scale_min_m && r <= resolved.scale_max_m)
         .collect();
     let scales = if scales.len() < 3 { scales_all } else { scales };
     let morph = adaptive_morphology_evidence(
@@ -287,15 +304,22 @@ pub fn run_arrays(
         &pyramid.characteristic_scale_m,
         &scales,
     )?;
-    say(46.0, "脊线", "子流域边界 + 补充证据脊线...")?;
+    stage_times.push(("尺度与形态".into(), t0.elapsed().as_secs_f32()));
+    t0 = std::time::Instant::now();
+
+    // ---- 4 reach 分水脊线与水文坡面单元 ----
+    say(36.0, "脊线", "reach 贡献区分水 + 水文单元...")?;
     let ridges =
         build_ridges(&coarse, &coarse_valid, &hydro, &pyramid, &morph.form)?;
     let units = build_slope_units(&coarse, &coarse_valid, &hydro, &ridges, &pyramid)?;
-    stage_times.push(("形态/脊线/单元".into(), t0.elapsed().as_secs_f32()));
-
-    // ---- 7 几何 ----
+    stage_times.push(("脊线与单元".into(), t0.elapsed().as_secs_f32()));
     t0 = std::time::Instant::now();
-    say(56.0, "几何", "约束距离 + 自适应尺度 + 相对位置...")?;
+
+    // ---- 5 自适应峰顶 watershed 与最终坡面单元 ----
+    say(44.0, "山体", "自适应峰顶 watershed 细分...")?;
+    // (build_slope_units 内部已完成山体交集)
+    // ---- 6 粗层 q_hydro/q_unit 并连续上采样 ----
+    say(52.0, "几何", "约束距离 + q_hydro/q_unit...")?;
     let geom = build_slope_geometry(
         &coarse,
         &coarse_valid,
@@ -304,14 +328,9 @@ pub fn run_arrays(
         &pyramid,
         params.advanced.low_relief_m,
     )?;
-    stage_times.push(("约束几何".into(), t0.elapsed().as_secs_f32()));
-
-    // ---- 8 隶属度 ----
-    say(64.0, "隶属", "模糊上/中/下隶属度...")?;
-    // q 场 3x3 中值平滑: 抑制锚点切换造成的椒盐反转(空间一致性)
-    let mut q_smoothed = geom.q_hydro.clone();
-    {
-        let mut buf = q_smoothed.clone();
+    // q_hydro 3x3 中值平滑(锚点切换椒盐抑制)
+    let q_hydro_smooth = {
+        let mut buf = geom.q_hydro.clone();
         for y in 1..ch - 1 {
             for x in 1..cw - 1 {
                 let i = y * cw + x;
@@ -332,11 +351,42 @@ pub fn run_arrays(
                 }
             }
         }
-        q_smoothed = buf;
-    }
-    // Task 10 前的粗层过渡: fine 证据以 NaN/粗形态 stub 传入,
-    // 融合退化为 q_hydro + q_unit 两源 + 形态指标
-    let fine_stub = crate::fine_position::FinePositionEvidence {
+        buf
+    };
+    let q_hydro_native = upsample(
+        &q_hydro_smooth,
+        cw,
+        ch,
+        resolved.coarse_res_m,
+        native_shape.width,
+        native_shape.height,
+        native_shape.resolution_m,
+    );
+    let q_unit_native = upsample(
+        &geom.q_unit,
+        cw,
+        ch,
+        resolved.coarse_res_m,
+        native_shape.width,
+        native_shape.height,
+        native_shape.resolution_m,
+    );
+    let scale_native = upsample(
+        &geom.adaptive_scale_m,
+        cw,
+        ch,
+        resolved.coarse_res_m,
+        native_shape.width,
+        native_shape.height,
+        native_shape.resolution_m,
+    );
+    stage_times.push(("约束几何".into(), t0.elapsed().as_secs_f32()));
+    t0 = std::time::Instant::now();
+
+    // ---- 7 原生 NTPI/细形态与融合隶属度 ----
+    say(60.0, "融合", "原生细尺度 NTPI + 三源融合...")?;
+    // 粗层初步融合(供盆地粗层 q 判据与低置信图)
+    let coarse_fine_stub = crate::fine_position::FinePositionEvidence {
         normalized_tpi: vec![f32::NAN; cn],
         q_fine: vec![f32::NAN; cn],
         slope_deg: morph.slope_deg.clone(),
@@ -345,15 +395,89 @@ pub fn run_arrays(
         strong_upper: vec![false; cn],
         strong_lower: vec![false; cn],
     };
-    let positions = classify_fused_positions(FusedPositionInput {
-        q_hydro: &q_smoothed,
+    let coarse_fused = classify_fused_positions(FusedPositionInput {
+        q_hydro: &q_hydro_smooth,
         q_unit: &geom.q_unit,
-        fine: &fine_stub,
+        fine: &coarse_fine_stub,
         valid: &coarse_valid,
     })?;
+    // 粗置信/形态上采样到原生
+    let coarse_conf_native = upsample(
+        &coarse_fused.confidence,
+        cw,
+        ch,
+        resolved.coarse_res_m,
+        native_shape.width,
+        native_shape.height,
+        native_shape.resolution_m,
+    );
+    let coarse_form_native: Vec<crate::geomorphon::Landform> = (0..nn)
+        .map(|i| {
+            // 最近邻上采样粗形态
+            let sx = (((i % native_shape.width) as f64 * native_shape.resolution_m
+                / resolved.coarse_res_m) as usize)
+                .min(cw - 1);
+            let sy = (((i / native_shape.width) as f64 * native_shape.resolution_m
+                / resolved.coarse_res_m) as usize)
+                .min(ch - 1);
+            morph.form[sy * cw + sx]
+        })
+        .collect();
+    let fine = build_fine_position(
+        &prepared.raw,
+        &prepared.valid,
+        native_shape,
+        &scale_native,
+        &coarse_conf_native,
+        &coarse_form_native,
+    )?;
+    let fused = classify_fused_positions(FusedPositionInput {
+        q_hydro: &q_hydro_native,
+        q_unit: &q_unit_native,
+        fine: &fine,
+        valid: &prepared.valid,
+    })?;
+    stage_times.push(("原生融合".into(), t0.elapsed().as_secs_f32()));
+    t0 = std::time::Instant::now();
 
-    // ---- 9 盆地 ----
-    say(70.0, "盆地", "低平候选 + 对象检验 + 边界重建...")?;
+    // ---- 8 盆地: 粗层检测 + 原生重建 ----
+    say(70.0, "盆地", "双分支候选 + 对象检验 + 原生重建...")?;
+    let slope_p90_coarse = coarse_slope_p90(&coarse, &coarse_valid, &prepared, hydro.shape, resolved.coarse_res_m);
+    // 原生 q_fused 均值聚合到粗层(粗层盆地判据用)
+    let q_fused_coarse: Vec<f32> = {
+        let mut out = vec![f32::NAN; cn];
+        let edge = |i: usize, total: usize| -> (usize, usize) {
+            let s2 = ((i as f64 * resolved.coarse_res_m / native_shape.resolution_m).round()
+                as usize)
+                .min(total);
+            let e2 = (((i + 1) as f64 * resolved.coarse_res_m / native_shape.resolution_m)
+                .round() as usize)
+                .min(total)
+                .max(s2 + 1)
+                .min(total.max(s2));
+            (s2, e2.min(total))
+        };
+        for cy in 0..ch {
+            let (y0, y1) = edge(cy, native_shape.height);
+            for cx in 0..cw {
+                let (x0, x1) = edge(cx, native_shape.width);
+                let (mut sum, mut c) = (0f64, 0u32);
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let i = y * native_shape.width + x;
+                        if prepared.valid[i] && fused.q_fused[i].is_finite() {
+                            sum += fused.q_fused[i] as f64;
+                            c += 1;
+                        }
+                    }
+                }
+                if c > 0 {
+                    out[cy * cw + cx] = (sum / c as f64) as f32;
+                }
+            }
+        }
+        out
+    };
     let basin = detect_basins(
         &coarse,
         &coarse_valid,
@@ -362,108 +486,249 @@ pub fn run_arrays(
         &units,
         &geom,
         &pyramid,
-        &positions.q_fused,
-        &coarse_slope_p90(&coarse, &coarse_valid, &prepared, hydro.shape, resolved.coarse_res_m),
+        &q_fused_coarse,
+        &slope_p90_coarse,
         &BasinConfig {
             tendency: params.basin_tendency,
             min_area_m2: params.basin_min_area_m2,
         },
     )?;
-
-    // ---- 10 组合与清理 ----
-    say(76.0, "组合", "编码组合 + 受约束清理...")?;
-    let mut fc: FinalClassification = compose_codes(
-        &coarse,
-        &coarse_valid,
-        &basin,
-        &positions,
-        params.advanced.hill_elevation_max_m,
-    )?;
-    // 高丘细分(亚类): 2000m 窗内起伏 <200 m 为低丘
-    refine_high_hills(&mut fc, &pyramid, params.advanced.hill_elevation_max_m);
-    let corrected = constrained_cleanup(
-        &mut fc,
-        &positions,
-        &units,
-        &geom,
+    // 原生脊屏障(粗脊上采样)
+    let ridge_native: Vec<bool> = (0..nn)
+        .map(|i| {
+            let sx = (((i % native_shape.width) as f64 * native_shape.resolution_m
+                / resolved.coarse_res_m) as usize)
+                .min(cw - 1);
+            let sy = (((i / native_shape.width) as f64 * native_shape.resolution_m
+                / resolved.coarse_res_m) as usize)
+                .min(ch - 1);
+            units.ridge_mask[sy * cw + sx]
+        })
+        .collect();
+    let basin_native = crate::basin::reconstruct_basin_native(
         &basin,
         hydro.shape,
-        params.postprocess_strength,
+        &fused.q_fused,
+        &fine,
+        &ridge_native,
+        &prepared.valid,
+        native_shape,
     )?;
-    let low_conf_pct = {
-        let lc = morph.low_confidence.iter().filter(|&&b| b).count();
-        100.0 * lc as f64 / cn as f64
-    };
-
-    // ---- 11 上采样到原生分辨率 ----
+    stage_times.push(("盆地".into(), t0.elapsed().as_secs_f32()));
     t0 = std::time::Instant::now();
-    say(84.0, "上采样", "粗层成果回投原生分辨率...")?;
-    let terrain = upscale_categorical(&fc.terrain, cw, ch, shape);
-    let subclass = upscale_categorical(&fc.geomorph_subclass, cw, ch, shape);
-    let confidence = crate::pipeline::upsample(&fc.confidence, cw, ch, resolved.coarse_res_m, shape.width, shape.height, shape.resolution_m);
-    // NoData 恢复: 原生无效一律 0/NaN
-    let mut terrain = terrain;
-    let mut subclass = subclass;
-    let mut confidence = confidence;
-    for i in 0..shape.width * shape.height {
-        if !prepared.valid[i] {
-            terrain[i] = 0;
-            subclass[i] = 0;
-            confidence[i] = f32::NAN;
+
+    // ---- 9 原生编码组合 + 最小对象 + 中位分隔 ----
+    say(80.0, "组合", "原生定码 + 边界细化...")?;
+    let mut terrain_native: Vec<u8> = (0..nn)
+        .map(|i| {
+            if !prepared.valid[i] {
+                0
+            } else if basin_native[i] {
+                1
+            } else {
+                let hill = prepared.raw[i] < params.advanced.hill_elevation_max_m;
+                match fused.raw[i] {
+                    SlopePosition::Upper => {
+                        if hill {
+                            3
+                        } else {
+                            6
+                        }
+                    }
+                    SlopePosition::Middle => {
+                        if hill {
+                            4
+                        } else {
+                            7
+                        }
+                    }
+                    SlopePosition::Lower => {
+                        if hill {
+                            5
+                        } else {
+                            8
+                        }
+                    }
+                }
+            }
+        })
+        .collect();
+    // 原生山体单元(粗单元最近邻上采样)与突出度
+    let unit_native: Vec<u32> = (0..nn)
+        .map(|i| {
+            let sx = (((i % native_shape.width) as f64 * native_shape.resolution_m
+                / resolved.coarse_res_m) as usize)
+                .min(cw - 1);
+            let sy = (((i / native_shape.width) as f64 * native_shape.resolution_m
+                / resolved.coarse_res_m) as usize)
+                .min(ch - 1);
+            units.unit_id[sy * cw + sx]
+        })
+        .collect();
+    let barrier_native: Vec<bool> = (0..nn)
+        .map(|i| !prepared.valid[i] || basin_native[i] || ridge_native[i])
+        .collect();
+    // 粗突出度上采样(粗层 0, 峰种 8m 近似)——细对象突出度由 NTPI 幅值代理
+    let prominence_native: Vec<f32> = fine
+        .normalized_tpi
+        .iter()
+        .map(|&t| if t.is_finite() { t.abs() * 10.0 } else { 0.0 })
+        .collect();
+    let _refine = crate::postprocess::refine_native_positions(
+        &mut terrain_native,
+        &fused.confidence,
+        &fused,
+        &fine,
+        &prepared.raw,
+        &prominence_native,
+        &unit_native,
+        &barrier_native,
+        &prepared.valid,
+        native_shape,
+    )?;
+    // 单元内 5x5 众数三轮(设计 6.4: 后处理限同一细分坡面单元;
+    // 消除 q/NTPI 边界抖动造成的原生中/下椒盐)
+    for _pass in 0..3 {
+        let src = terrain_native.clone();
+        for y in 1..native_shape.height - 1 {
+            for x in 1..native_shape.width - 1 {
+                let i = y * native_shape.width + x;
+                if !prepared.valid[i] || basin_native[i] || ridge_native[i] {
+                    continue;
+                }
+                let mut cnt = [0u16; 256];
+                let u0 = unit_native[i];
+                for dy in -2i64..=2 {
+                    for dx in -2i64..=2 {
+                        let ny = y as i64 + dy;
+                        let nx = x as i64 + dx;
+                        if ny < 0 || nx < 0 || ny >= native_shape.height as i64 || nx >= native_shape.width as i64 {
+                            continue;
+                        }
+                        let j = ny as usize * native_shape.width + nx as usize;
+                        if prepared.valid[j] && !basin_native[j] && unit_native[j] == u0 {
+                            cnt[src[j] as usize] += 1;
+                        }
+                    }
+                }
+                if let Some(best) = (3u8..=8)
+                    .filter(|&c| matches!(c, 3..=8))
+                    .max_by_key(|&c| (cnt[c as usize], c))
+                {
+                    if cnt[best as usize] >= 13 {
+                        terrain_native[i] = best;
+                    }
+                }
+            }
         }
     }
-    // 统计
+    let mono_fixed = crate::postprocess::native_monotonic_correction(
+        &mut terrain_native,
+        &fused,
+        &prepared.raw,
+        &basin_native,
+        &prepared.valid,
+        native_shape,
+    );
+    let _ = mono_fixed;
+    // 亚类(原生高程)
+    let mut subclass_native: Vec<u8> = vec![0u8; nn];
+    for i in 0..nn {
+        if !prepared.valid[i] {
+            continue;
+        }
+        if basin_native[i] {
+            subclass_native[i] = 7;
+        } else if prepared.raw[i] < params.advanced.hill_elevation_max_m {
+            // 高丘细分: 粗特征起伏 >=200m
+            let sx = (((i % native_shape.width) as f64 * native_shape.resolution_m
+                / resolved.coarse_res_m) as usize)
+                .min(cw - 1);
+            let sy = (((i / native_shape.width) as f64 * native_shape.resolution_m
+                / resolved.coarse_res_m) as usize)
+                .min(ch - 1);
+            subclass_native[i] =
+                if pyramid.characteristic_relief_m[sy * cw + sx] >= 200.0 { 2 } else { 1 };
+        } else if prepared.raw[i] < 1000.0 {
+            subclass_native[i] = 3;
+        } else if prepared.raw[i] < 3500.0 {
+            subclass_native[i] = 4;
+        } else if prepared.raw[i] < 5000.0 {
+            subclass_native[i] = 5;
+        } else {
+            subclass_native[i] = 6;
+        }
+    }
+    let confidence_native: Vec<f32> = fused.confidence.clone();
+    stage_times.push(("组合与细化".into(), t0.elapsed().as_secs_f32()));
+    t0 = std::time::Instant::now();
+
+    // ---- 统计 ----
     let mut stats: Vec<(u8, f64)> = vec![(0, 0.0); 9];
-    for &c in &terrain {
+    for &c in &terrain_native {
         stats[c as usize].0 = c;
         stats[c as usize].1 += 1.0;
     }
-    stage_times.push(("上采样".into(), t0.elapsed().as_secs_f32()));
+    let code2 = stats[2].1 as usize;
+    // 上/下直接接触统计(报告)
+    let contact_count = count_upper_lower_contacts(&terrain_native, &prepared.valid, native_shape);
+    // 低置信比例
+    let low_conf_pct = {
+        let lc = (0..nn)
+            .filter(|&i| prepared.valid[i] && fused.confidence[i] < 0.35)
+            .count();
+        100.0 * lc as f64 / nn as f64
+    };
+    stage_times.push(("统计".into(), t0.elapsed().as_secs_f32()));
 
-    // ---- 诊断图层(粗层) ----
-    let raw_pos: Vec<u8> = positions
-        .raw
-        .iter()
-        .zip(coarse_valid.iter())
-        .map(|(r, &v)| if v { match r { SlopePosition::Upper => 3, SlopePosition::Middle => 4, SlopePosition::Lower => 5 } } else { 0 })
+    // ---- 诊断 ----
+    let raw_native: Vec<u8> = (0..nn)
+        .map(|i| {
+            if !prepared.valid[i] {
+                0
+            } else {
+                match fused.raw[i] {
+                    SlopePosition::Upper => 3,
+                    SlopePosition::Middle => 4,
+                    SlopePosition::Lower => 5,
+                }
+            }
+        })
         .collect();
     let diagnostics = DiagnosticLayers {
-        hydro_conditioning_depth: hydro.conditioning_depth.clone(),
-        stream_level: hydro.stream_level.clone(),
-        ridge_mask: ridges.mask.iter().map(|&b| b as u8).collect(),
-        slope_unit: units.unit_id.clone(),
-        adaptive_scale_m: geom.adaptive_scale_m.clone(),
-        hand_m: geom.hand_m.clone(),
-        relative_position: geom.q_hydro.clone(),
-        slope_position_raw: raw_pos,
-        basin_candidate: basin.candidate.iter().map(|&b| b as u8).collect(),
-        basin_core: basin.core.iter().map(|&b| b as u8).collect(),
-        basin_mask: basin.mask.iter().map(|&b| b as u8).collect(),
+        coarse: CoarseDiagnosticLayers {
+            hydro_conditioning_depth: hydro.conditioning_depth.clone(),
+            stream_level: hydro.stream_level.clone(),
+            stream_reach: hydro.reaches.contributing_reach_id.clone(),
+            ridge_mask: ridges.mask.iter().map(|&b| b as u8).collect(),
+            slope_unit: units.unit_id.clone(),
+            adaptive_peak_seed: units.peak_seed.iter().map(|&b| b as u8).collect(),
+            mountain_unit: units.mountain_unit_id.clone(),
+            adaptive_scale_m: geom.adaptive_scale_m.clone(),
+            hand_m: geom.hand_m.clone(),
+            q_hydro: q_hydro_smooth.clone(),
+            q_unit: geom.q_unit.clone(),
+            basin_closed_candidate: basin.closed_candidate.iter().map(|&b| b as u8).collect(),
+            basin_open_valley_candidate: basin
+                .open_valley_candidate
+                .iter()
+                .map(|&b| b as u8)
+                .collect(),
+            basin_object_id: basin.object_id.clone(),
+        },
+        native: NativeDiagnosticLayers {
+            normalized_tpi_fine: fine.normalized_tpi.clone(),
+            q_fused: fused.q_fused.clone(),
+            slope_position_native_raw: raw_native,
+            basin_mask: basin_native.iter().map(|&b| b as u8).collect(),
+        },
     };
-
-    // ---- 报告 ----
-    let code2 = stats[2].1;
-    let report = build_report(
-        &resolved,
-        &scales,
-        &stats,
-        shape,
-        &basin,
-        low_conf_pct,
-        corrected,
-        &stage_times,
-        code2 as usize,
-    );
-    say(88.0, "完成", "分析网格就绪")?;
+    say(88.0, "完成", "原生成果就绪")?;
 
     let mut coarse_meta = demo_meta(hydro.shape)?;
     coarse_meta.geo_keys = prepared.meta.geo_keys.clone();
     coarse_meta.geo_ascii = prepared.meta.geo_ascii.clone();
-    coarse_meta.pixel_scale = [
-        resolved.coarse_res_m,
-        resolved.coarse_res_m,
-        0.0,
-    ];
+    coarse_meta.pixel_scale = [resolved.coarse_res_m, resolved.coarse_res_m, 0.0];
     coarse_meta.tiepoint = {
         let mut t = prepared.meta.tiepoint;
         t[3] += resolved.coarse_res_m / 2.0;
@@ -471,19 +736,61 @@ pub fn run_arrays(
         t
     };
 
+    let report = build_report(
+        &resolved,
+        &scales,
+        &stats,
+        native_shape,
+        &basin,
+        low_conf_pct,
+        contact_count,
+        &stage_times,
+        code2,
+        hydro.reaches.reach_count,
+        units.unit_id.iter().copied().max().unwrap_or(0),
+    );
     Ok(ArrayOutputs {
-        terrain,
-        geomorph_subclass: subclass,
-        confidence,
+        terrain: terrain_native,
+        geomorph_subclass: subclass_native,
+        confidence: confidence_native,
         diagnostics,
         stats,
         report,
-        native_shape: shape,
+        native_shape,
         coarse_shape: hydro.shape,
         coarse_meta,
     })
 }
 
+/// 非屏障上/下四邻接计数(报告用)
+fn count_upper_lower_contacts(terrain: &[u8], valid: &[bool], shape: RasterShape) -> usize {
+    let w = shape.width;
+    let h = shape.height;
+    let is_upper = |c: u8| matches!(c, 3 | 6);
+    let is_lower = |c: u8| matches!(c, 5 | 8);
+    let mut cnt = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if !valid[i] {
+                continue;
+            }
+            if x + 1 < w && valid[i + 1] {
+                let (a, b) = (terrain[i], terrain[i + 1]);
+                if (is_upper(a) && is_lower(b)) || (is_lower(a) && is_upper(b)) {
+                    cnt += 1;
+                }
+            }
+            if y + 1 < h && valid[i + w] {
+                let (a, b) = (terrain[i], terrain[i + w]);
+                if (is_upper(a) && is_lower(b)) || (is_lower(a) && is_upper(b)) {
+                    cnt += 1;
+                }
+            }
+        }
+    }
+    cnt
+}
 /// 便捷构造内存场景元数据(测试入口)
 fn demo_meta(shape: RasterShape) -> Result<GeoMeta> {
     let mut m = GeoMeta::from_origin(
@@ -586,38 +893,7 @@ fn coarse_average(
 }
 
 /// 高丘细分: <500m 且特征起伏 >=200m -> 高丘(亚类 2)
-fn refine_high_hills(fc: &mut FinalClassification, pyramid: &ScalePyramid, hill_max: f32) {
-    for i in 0..fc.geomorph_subclass.len() {
-        if fc.geomorph_subclass[i] == 1
-            && pyramid.characteristic_relief_m
-                .get(i)
-                .copied()
-                .unwrap_or(0.0)
-                >= 200.0
-        {
-            fc.geomorph_subclass[i] = 2;
-        }
-    }
-    let _ = hill_max;
-}
-
 /// 类别最近邻上采样
-fn upscale_categorical(src: &[u8], sw: usize, sh: usize, dst: RasterShape) -> Vec<u8> {
-    let res = sw as f64;
-    let scale_x = sw as f64 / dst.width as f64;
-    let scale_y = sh as f64 / dst.height as f64;
-    let _ = res;
-    let mut out = vec![0u8; dst.width * dst.height];
-    out.par_chunks_mut(dst.width).enumerate().for_each(|(y, row)| {
-        let sy = ((y as f64 + 0.5) * scale_y) as usize % sh;
-        for (x, out) in row.iter_mut().enumerate() {
-            let sx = ((x as f64 + 0.5) * scale_x) as usize % sw;
-            *out = src[sy * sw + sx];
-        }
-    });
-    out
-}
-
 /// 双线性上采样(连续诊断层)
 fn upsample(src: &[f32], sw: usize, sh: usize, src_res: f64, dst_w: usize, dst_h: usize, dst_res: f64) -> Vec<f32> {
     let mut dst = vec![f32::NAN; dst_w * dst_h];
@@ -656,9 +932,11 @@ fn build_report(
     shape: RasterShape,
     basin: &BasinResult,
     low_conf_pct: f64,
-    corrected: usize,
+    contact_count: usize,
     stage_times: &[(String, f32)],
     code2: usize,
+    reach_count: u32,
+    unit_count: u32,
 ) -> String {
     let names = [
         (0u8, "NoData"),
@@ -696,14 +974,50 @@ fn build_report(
         "\n编码 2 为保留码, 生成计数必须为 0 (实际 {code2})\n"
     ));
     out.push_str(&format!(
-        "盆地对象: {} 个, 接受 {} 个\n低置信像元: {:.2}%\n单调修正像元: {}\n\n阶段耗时:\n",
+        "河段 reach 数: {}
+山体单元数: {}
+盆地对象: {} 个, 接受 {} 个(闭合 {}, 开放宽谷 {})
+低置信像元: {:.2}%
+非屏障上/下直接接触: {}
+
+盆地对象明细(id 分支 面积 宽度 中宽 内起伏 围限 接受 拒绝原因):
+",
+        reach_count,
+        unit_count,
         basin.objects.len(),
         basin.objects.iter().filter(|o| o.accepted).count(),
+        basin.objects.iter().filter(|o| o.accepted && o.branch == crate::basin::BasinBranch::Closed).count(),
+        basin.objects.iter().filter(|o| o.accepted && o.branch == crate::basin::BasinBranch::OpenValley).count(),
         low_conf_pct,
-        corrected
+        contact_count
     ));
+    for o in &basin.objects {
+        let mut reasons = Vec::new();
+        if o.rejection_flags & crate::basin::REJECT_AREA != 0 { reasons.push("AREA"); }
+        if o.rejection_flags & crate::basin::REJECT_WIDTH != 0 { reasons.push("WIDTH"); }
+        if o.rejection_flags & crate::basin::REJECT_INNER_RELIEF != 0 { reasons.push("INNER_RELIEF"); }
+        if o.rejection_flags & crate::basin::REJECT_ENCLOSURE != 0 { reasons.push("ENCLOSURE"); }
+        if o.rejection_flags & crate::basin::REJECT_HYDROLOGY != 0 { reasons.push("HYDROLOGY"); }
+        if o.rejection_flags & crate::basin::REJECT_PERSISTENCE != 0 { reasons.push("PERSISTENCE"); }
+        if o.rejection_flags & crate::basin::REJECT_NO_CORE != 0 { reasons.push("NO_CORE"); }
+        let branch = match o.branch {
+            crate::basin::BasinBranch::Closed => "Closed",
+            crate::basin::BasinBranch::OpenValley => "OpenValley",
+        };
+        out.push_str(&format!(
+            "  {} {} {:>10.0}m2 {:>6.0}m {:>6.0}m {:>5.1}m {:>6.1}m {} reject={}
+",
+            o.id, branch, o.area_m2, o.max_width_m, o.median_width_m,
+            o.inner_relief_m, o.surround_rise_m, o.accepted,
+            if reasons.is_empty() { "NONE".to_string() } else { reasons.join("|") }
+        ));
+    }
+    out.push_str("
+阶段耗时:
+");
     for (name, t) in stage_times {
-        out.push_str(&format!("  {name}: {t:.1}s\n"));
+        out.push_str(&format!("  {name}: {t:.1}s
+"));
     }
     out
 }
@@ -749,18 +1063,30 @@ pub fn run(
         let d = out_dir.join("diagnostics");
         std::fs::create_dir_all(&d)?;
         let dg = &out.diagnostics;
+        let dc = &dg.coarse;
+        let dn = &dg.native;
         let cmeta = &out.coarse_meta;
-        geotiff::write_f32(d.join("hydro_conditioning_depth.tif"), cmeta, &dg.hydro_conditioning_depth)?;
-        geotiff::write_u8_cmap(d.join("stream_level.tif"), cmeta, &dg.stream_level, &cmap)?;
-        geotiff::write_u8_cmap(d.join("ridge_mask.tif"), cmeta, &dg.ridge_mask, &cmap)?;
-        geotiff::write_u32(d.join("slope_unit.tif"), cmeta, &dg.slope_unit)?;
-        geotiff::write_f32(d.join("adaptive_scale_m.tif"), cmeta, &dg.adaptive_scale_m)?;
-        geotiff::write_f32(d.join("hand_m.tif"), cmeta, &dg.hand_m)?;
-        geotiff::write_f32(d.join("relative_position.tif"), cmeta, &dg.relative_position)?;
-        geotiff::write_u8_cmap(d.join("slope_position_raw.tif"), cmeta, &dg.slope_position_raw, &cmap)?;
-        geotiff::write_u8_cmap(d.join("basin_candidate.tif"), cmeta, &dg.basin_candidate, &cmap)?;
-        geotiff::write_u8_cmap(d.join("basin_core.tif"), cmeta, &dg.basin_core, &cmap)?;
-        geotiff::write_u8_cmap(d.join("basin_mask.tif"), cmeta, &dg.basin_mask, &cmap)?;
+        let nmeta = &meta5;
+        geotiff::write_f32(d.join("hydro_conditioning_depth.tif"), cmeta, &dc.hydro_conditioning_depth)?;
+        geotiff::write_u8_cmap(d.join("stream_level.tif"), cmeta, &dc.stream_level, &cmap)?;
+        geotiff::write_u8_cmap(d.join("ridge_mask.tif"), cmeta, &dc.ridge_mask, &cmap)?;
+        geotiff::write_u32(d.join("slope_unit.tif"), cmeta, &dc.slope_unit)?;
+        geotiff::write_f32(d.join("adaptive_scale_m.tif"), cmeta, &dc.adaptive_scale_m)?;
+        geotiff::write_f32(d.join("hand_m.tif"), cmeta, &dc.hand_m)?;
+        geotiff::write_f32(d.join("relative_position.tif"), nmeta, &dn.q_fused)?;
+        geotiff::write_u8_cmap(d.join("slope_position_native_raw.tif"), nmeta, &dn.slope_position_native_raw, &cmap)?;
+        geotiff::write_u8_cmap(d.join("basin_candidate.tif"), cmeta, &dc.basin_closed_candidate, &cmap)?;
+        geotiff::write_u32(d.join("basin_object_id.tif"), cmeta, &dc.basin_object_id)?;
+        geotiff::write_u8_cmap(d.join("basin_mask.tif"), nmeta, &dn.basin_mask, &cmap)?;
+        geotiff::write_u32(d.join("stream_reach.tif"), cmeta, &dc.stream_reach)?;
+        geotiff::write_u8_cmap(d.join("adaptive_peak_seed.tif"), cmeta, &dc.adaptive_peak_seed, &cmap)?;
+        geotiff::write_u32(d.join("mountain_unit.tif"), cmeta, &dc.mountain_unit)?;
+        geotiff::write_f32(d.join("q_hydro.tif"), cmeta, &dc.q_hydro)?;
+        geotiff::write_f32(d.join("q_unit.tif"), cmeta, &dc.q_unit)?;
+        geotiff::write_f32(d.join("normalized_tpi_fine.tif"), nmeta, &dn.normalized_tpi_fine)?;
+        geotiff::write_f32(d.join("q_fused.tif"), nmeta, &dn.q_fused)?;
+        geotiff::write_u8_cmap(d.join("basin_closed_candidate.tif"), cmeta, &dc.basin_closed_candidate, &cmap)?;
+        geotiff::write_u8_cmap(d.join("basin_open_valley_candidate.tif"), cmeta, &dc.basin_open_valley_candidate, &cmap)?;
     }
     Ok(Outputs {
         terrain: out.terrain,

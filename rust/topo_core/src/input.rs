@@ -171,6 +171,29 @@ pub fn prepare_values(values: Vec<f32>, meta: GeoMeta, cfg: &InputConfig) -> Res
     })
 }
 
+/// 带外部有效掩膜的输入准备(run_arrays 的 valid 参数由此进入,
+/// 掩膜外的有限值同样视为无效)
+pub fn prepare_values_with_valid(
+    values: Vec<f32>,
+    external_valid: &[bool],
+    meta: GeoMeta,
+    cfg: &InputConfig,
+) -> Result<PreparedDem> {
+    if values.len() != external_valid.len() {
+        return Err(CoreError::Invalid(format!(
+            "外部有效掩膜长度 {} 与像元数 {} 不一致",
+            external_valid.len(),
+            values.len()
+        )));
+    }
+    let masked: Vec<f32> = values
+        .iter()
+        .zip(external_valid.iter())
+        .map(|(&v, &ok)| if ok { v } else { f32::NAN })
+        .collect();
+    prepare_values(masked, meta, cfg)
+}
+
 /// 读取 GeoTIFF 并完成输入准备
 pub fn prepare_input(path: &Path, cfg: &InputConfig) -> Result<PreparedDem> {
     let (values, meta) = read_f32(path)?;

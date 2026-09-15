@@ -863,17 +863,17 @@ git commit -m "fix: distinguish closed basins from open wide valleys"
 - Consumes: Tasks 2–9 production products.
 - Produces: formal 5 m terrain output, expanded diagnostics, detailed basin report.
 
-- [ ] **Step 1: Add an integration test for the new stage order**
+- [x] **Step 1: Add an integration test for the new stage order**
 
 Run the compound terrain through `run_arrays_for_test`. Assert diagnostics contain nonzero reach IDs, at least two mountain units, finite `q_hydro/q_unit/q_fused`, fine NTPI, no code 2, and a distinct class response over the 75 m hill but not the 30 m mound.
 
-- [ ] **Step 2: Run and verify failure**
+- [x] **Step 2: Run and verify failure**
 
 Run: `cd rust; cargo test --release --test end_state native_fusion_pipeline`
 
 Expected: missing diagnostic fields.
 
-- [ ] **Step 3: Correct array preparation and interpolation defects**
+- [x] **Step 3: Correct array preparation and interpolation defects**
 
 `run_arrays` must consume its `valid` argument instead of discarding `_valid`. Add `prepare_values_with_valid` or pass the supplied mask into `prepare_values`. Fix bilinear interpolation to the exact formula:
 
@@ -886,7 +886,7 @@ Expected: missing diagnostic fields.
 
 Replace `% sw/% sh` in categorical upsampling with `.min(sw-1)/.min(sh-1)` clamping.
 
-- [ ] **Step 4: Integrate the corrected stage order**
+- [x] **Step 4: Integrate the corrected stage order**
 
 Use this order:
 
@@ -903,7 +903,7 @@ Use this order:
 
 Do not classify on the coarse grid and nearest-neighbour-expand the final code. Only continuous evidence and barriers are upsampled; final code selection happens at native resolution.
 
-- [ ] **Step 5: Expand diagnostics with explicit grids**
+- [x] **Step 5: Expand diagnostics with explicit grids**
 
 Replace the flat diagnostics structure with:
 
@@ -940,7 +940,7 @@ pub struct DiagnosticLayers {
 
 Write coarse fields using `coarse_meta` and native fields using source DEM metadata. Continue writing `relative_position.tif` as the same values as native `q_fused.tif` for the formal product name; do not use it for `q_hydro`.
 
-- [ ] **Step 6: Make the report explain every rejection**
+- [x] **Step 6: Make the report explain every rejection**
 
 Report reach count, mountain-unit count, maximum/median unit area, upper/lower direct-contact count, branch candidate area, branch object count, accepted count, and one row per basin object:
 
@@ -950,7 +950,7 @@ id branch area_m2 width_max width_p50 inner_relief surround_rise accepted reject
 
 Print `reject=NONE` only for accepted objects. Decode every set flag; do not stop at the first reason.
 
-- [ ] **Step 7: Run integration tests and commit**
+- [x] **Step 7: Run integration tests and commit**
 
 Run:
 

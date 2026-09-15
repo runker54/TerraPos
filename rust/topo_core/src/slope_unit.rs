@@ -173,13 +173,21 @@ pub fn build_slope_units(
     // ---- 山体 watershed 交集(本轮 Task 3): (水文单元, 山体单元) 元组重标 ----
     // 大水文单元被峰顶 watershed 天然细分(含>=2 种子/超宽/超面积三条件);
     // mountain=0(屏障/无种子区)保留水文标签不细分
+    // 山体 watershed 屏障只用强脊(主分水/三证据俱全, strength>=1):
+    // 弱补充证据脊(reach 分水穿过丘顶等)会把独立山丘劈进两侧大山
+    let strong_ridge: Vec<bool> = ridges
+        .strength
+        .iter()
+        .zip(ridge_mask.iter())
+        .map(|(&s, &m)| m && s >= 0.999)
+        .collect();
     let mountain = crate::segment::adaptive_mountain_units(
         dem,
         valid,
         hydro.shape,
         pyramid,
         &valley_mask,
-        &ridge_mask,
+        &strong_ridge,
     )?;
     let mut compact: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
     let mut unit_id_final = vec![0u32; unit_id.len()];
