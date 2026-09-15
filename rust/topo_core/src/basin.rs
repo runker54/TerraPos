@@ -332,7 +332,7 @@ pub fn detect_basins(
             continue;
         }
         let h_star = pyramid.characteristic_relief_m[i].max(0.0);
-        let l = geometry.local_width_m[i];
+        let _l = geometry.local_width_m[i];
         let slope_limit = SLOPE_LIMITS[subclass_index(dem[i], h_star)] * tendency_factor;
         if morph.slope_deg[i] > slope_limit {
             continue;
