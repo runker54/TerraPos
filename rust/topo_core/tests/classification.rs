@@ -310,3 +310,48 @@ fn traces_monotonic_after_constrained_cleanup() {
     let rate = monotonic as f64 / traces.len() as f64;
     assert!(rate >= 0.95, "单调率 {rate:.3} < 95%");
 }
+
+// ---------------- 本轮结构回归: 上/下直接接触 ----------------
+
+/// 复合地形上非屏障处坡上与坡下四邻接 <= 类别边界 1%
+#[test]
+fn upper_lower_contact_rate_below_one_percent() {
+    let t = common::compound_mountain(281, 281, 10.0);
+    let valid = vec![true; t.dem.len()];
+    let out = topo_core::pipeline::run_arrays_for_test(&t.dem, &valid, t.shape, &Default::default())
+        .unwrap();
+    let w = t.shape.width;
+    let h = t.shape.height;
+    let is_upper = |c: u8| matches!(c, 3 | 6);
+    let is_lower = |c: u8| matches!(c, 5 | 8);
+    let (mut contacts, mut total_edges) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if x + 1 < w {
+                let (a, b) = (out.terrain[i], out.terrain[i + 1]);
+                if a != b {
+                    total_edges += 1;
+                }
+                if (is_upper(a) && is_lower(b)) || (is_lower(a) && is_upper(b)) {
+                    contacts += 1;
+                }
+            }
+            if y + 1 < h {
+                let (a, b) = (out.terrain[i], out.terrain[i + w]);
+                if a != b {
+                    total_edges += 1;
+                }
+                if (is_upper(a) && is_lower(b)) || (is_lower(a) && is_upper(b)) {
+                    contacts += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        contacts * 100 <= total_edges,
+        "上/下直接接触 {}/{} > 1%",
+        contacts,
+        total_edges
+    );
+}

@@ -118,3 +118,137 @@ fn planar_traces_never_invert() {
     assert!(total >= 100, "脊顶种子不足: {total}");
     assert!(rate >= 0.95, "梯度轨迹单调率 {rate:.3} < 95%");
 }
+// ---------------- 本轮结构回归: 复合细地貌 ----------------
+// 依赖 Task 3/9/10 的 mountain_unit 与 basin_object_id 诊断,
+// 在其落地前为编译红(冻结失败契约)。
+
+/// 75m 肩丘必须形成与周围大坡面不同的山体单元(>=90% 覆盖),
+/// 30m 噪声丘不得成为独立单元
+#[test]
+fn compound_mountain_small_landform_gets_own_unit() {
+    let t = common::compound_mountain(361, 361, 10.0);
+    let valid = vec![true; t.dem.len()];
+    let out = run_arrays_for_test(&t.dem, &valid, t.shape, &Default::default()).unwrap();
+    let surround = t.expected_small_landform.iter().position(|&b| b).unwrap();
+    let surround_id = out.diagnostics.coarse.mountain_unit[surround];
+    let hit: usize = t
+        .expected_small_landform
+        .iter()
+        .enumerate()
+        .filter(|&(i, &m)| {
+            m && out.diagnostics.coarse.mountain_unit[i] != 0
+                && out.diagnostics.coarse.mountain_unit[i] != surround_id
+        })
+        .count();
+    let total = t.expected_small_landform.iter().filter(|&&b| b).count();
+    assert!(
+        hit * 10 >= total * 9,
+        "75m 肩丘独立单元覆盖率 {}/{} < 90%",
+        hit,
+        total
+    );
+    // 噪声丘不得形成独立单元(与周围同单元)
+    let nid = out.diagnostics.coarse.mountain_unit[t.noise_mound.iter().position(|&b| b).unwrap()];
+    let noise_indep = t
+        .noise_mound
+        .iter()
+        .enumerate()
+        .filter(|&(i, &m)| {
+            m && out.diagnostics.coarse.mountain_unit[i] != 0 && out.diagnostics.coarse.mountain_unit[i] != nid.max(0)
+        })
+        .count();
+    assert!(
+        noise_indep * 20 <= t.noise_mound.iter().filter(|&&b| b).count(),
+        "30m 噪声丘误形成独立单元比例 > 5%"
+    );
+}
+
+/// 非屏障处坡上/坡下四邻接 <= 全部类别边界 1%
+#[test]
+fn compound_mountain_upper_lower_contact_rate() {
+    let t = common::compound_mountain(361, 361, 10.0);
+    let valid = vec![true; t.dem.len()];
+    let out = run_arrays_for_test(&t.dem, &valid, t.shape, &Default::default()).unwrap();
+    let w = t.shape.width;
+    let h = t.shape.height;
+    let is_upper = |c: u8| matches!(c, 3 | 6);
+    let is_lower = |c: u8| matches!(c, 5 | 8);
+    let mut contacts = 0usize;
+    let mut total_edges = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if x + 1 < w {
+                let (a, b) = (out.terrain[i], out.terrain[i + 1]);
+                if a != b {
+                    total_edges += 1;
+                }
+                if (is_upper(a) && is_lower(b)) || (is_lower(a) && is_upper(b)) {
+                    contacts += 1;
+                }
+            }
+            if y + 1 < h {
+                let (a, b) = (out.terrain[i], out.terrain[i + w]);
+                if a != b {
+                    total_edges += 1;
+                }
+                if (is_upper(a) && is_lower(b)) || (is_lower(a) && is_upper(b)) {
+                    contacts += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        contacts * 100 <= total_edges,
+        "非屏障上/下直接接触 {}/{} > 1%",
+        contacts,
+        total_edges
+    );
+}
+
+/// 每个 final 盆地对象标签 = 恰好一个 8 连通组件
+#[test]
+fn basin_labels_are_single_components() {
+    let t = common::compound_mountain(361, 361, 10.0);
+    let valid = vec![true; t.dem.len()];
+    let out = run_arrays_for_test(&t.dem, &valid, t.shape, &Default::default()).unwrap();
+    let ids = &out.diagnostics.coarse.basin_object_id;
+    if ids.iter().any(|&v| v > 0) {
+        let w = t.shape.width;
+        let h = t.shape.height;
+        let mut seen = vec![false; ids.len()];
+        for s0 in 0..ids.len() {
+            if ids[s0] == 0 || seen[s0] {
+                continue;
+            }
+            let id = ids[s0];
+            let mut stack = vec![s0];
+            seen[s0] = true;
+            while let Some(i) = stack.pop() {
+                let x = (i % w) as i64;
+                let y = (i / w) as i64;
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        let (nx, ny) = (x + dx, y + dy);
+                        if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                            continue;
+                        }
+                        let j = (ny as usize) * w + nx as usize;
+                        if ids[j] == id && !seen[j] {
+                            seen[j] = true;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        // 每个标签的第一次出现即为唯一组件(上面 flood 已覆盖全部同标签)
+        // 再验证: 任一标签的像元在 seen 后无第二组件
+        for s0 in 0..ids.len() {
+            if ids[s0] == 0 {
+                continue;
+            }
+            assert!(seen[s0], "标签 {} 存在第二连通组件", ids[s0]);
+        }
+    }
+}

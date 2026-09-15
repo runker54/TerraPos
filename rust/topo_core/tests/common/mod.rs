@@ -284,3 +284,81 @@ pub fn full_chain(
     .unwrap();
     (ctx, ridges, units, geom, morph)
 }
+
+// ---------------- 复合细地貌夹具(本轮结构回归) ----------------
+
+/// 宽山体 + 75m 半宽 8m 突出度肩丘 + 30m 半宽 1.5m 噪声丘
+pub struct CompoundTerrain {
+    pub dem: Vec<f32>,
+    pub shape: RasterShape,
+    /// 75m 肩丘的解析范围(应形成独立山体单元/独立部位响应)
+    pub expected_small_landform: Vec<bool>,
+    /// 30m 噪声丘(不得成为独立单元)
+    pub noise_mound: Vec<bool>,
+}
+
+pub fn compound_mountain(width: usize, height: usize, res: f64) -> CompoundTerrain {
+    let mut dem = vec![0.0; width * height];
+    let mut expected_small_landform = vec![false; dem.len()];
+    let mut noise_mound = vec![false; dem.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let xm = (x as f64 + 0.5 - width as f64 / 2.0) * res;
+            let ym = (y as f64 + 0.5 - height as f64 / 2.0) * res;
+            let broad = 160.0 * (1.0 - (xm / 900.0).abs()).max(0.0);
+            let d_small = ((xm - 280.0).powi(2) + (ym + 120.0).powi(2)).sqrt();
+            let d_noise = ((xm + 220.0).powi(2) + (ym - 160.0).powi(2)).sqrt();
+            let small = 8.0 * (1.0 - d_small / 75.0).max(0.0);
+            let noise = 1.5 * (1.0 - d_noise / 30.0).max(0.0);
+            let i = y * width + x;
+            dem[i] = (800.0 + 0.01 * ym + broad + small + noise) as f32;
+            expected_small_landform[i] = d_small <= 75.0;
+            noise_mound[i] = d_noise <= 30.0;
+        }
+    }
+    CompoundTerrain {
+        dem,
+        shape: RasterShape { width, height, resolution_m: res },
+        expected_small_landform,
+        noise_mound,
+    }
+}
+
+/// Y 形河网: 两条支流汇入一条干流(7x7, 手工 flow_to)
+/// 返回 (flow_to, stream, shape); 河道从 (0,1) 与 (0,5) 向下
+/// 汇于 (4,3) 后流出 (6,3)
+pub fn y_stream_network() -> (Vec<u32>, Vec<bool>, RasterShape) {
+    let w = 7usize;
+    let h = 7usize;
+    let n = w * h;
+    let mut flow_to = vec![u32::MAX; n];
+    let mut stream = vec![false; n];
+    let idx = |x: usize, y: usize| y * w + x;
+    // 支流 A: (3,0)->(3,1)->(3,2)->(3,3) 汇点
+    let trib_a = [(3usize, 0usize), (3, 1), (3, 2), (3, 3)];
+    // 支流 B: (1,0)->(1,1)->(2,2) 斜接 (3,3) 汇点
+    let trib_b = [(1usize, 0usize), (1, 1), (2, 2)];
+    // 干流: (3,3)->(3,4)->(3,5)->(3,6) 出口
+    let trunk = [(3usize, 4usize), (3, 5), (3, 6)];
+    let mut set = |cells: &[(usize, usize)]| {
+        for k in 0..cells.len() {
+            let (x, y) = cells[k];
+            stream[idx(x, y)] = true;
+            if k + 1 < cells.len() {
+                let (nx, ny) = cells[k + 1];
+                flow_to[idx(x, y)] = idx(nx, ny) as u32;
+            }
+        }
+    };
+    set(&trib_a);
+    set(&trib_b);
+    set(&trunk);
+    // 支流 B 尾接汇点, 支流 A 尾接汇点
+    flow_to[idx(2, 2)] = idx(3, 3) as u32;
+    flow_to[idx(3, 2)] = idx(3, 3) as u32;
+    // 汇点流入干流首
+    flow_to[idx(3, 3)] = idx(3, 4) as u32;
+    // 出口指向自身
+    flow_to[idx(3, 6)] = idx(3, 6) as u32;
+    (flow_to, stream, RasterShape { width: w, height: h, resolution_m: 10.0 })
+}

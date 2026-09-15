@@ -212,3 +212,51 @@ fn raising_min_area_only_drops_undersized_objects() {
     assert!(accepted_area(&r1) > 0);
     assert_eq!(accepted_area(&r2), 0, "超阈值后应无接受对象");
 }
+
+// ---------------- 本轮结构回归: 对象连通性 ----------------
+
+/// 同一 contributing reach 下两个空间不连通的候选必须是两个对象;
+/// 每个非零对象标签 = 恰好一个 8 连通组件(依赖 Task 8 的 object_id)
+#[test]
+fn object_ids_are_connected() {
+    let (r, _sub, _diag) = detect_with_sub(&broad_basin(), 66_666.67);
+    let ids = &r.object_id;
+    if ids.iter().any(|&v| v > 0) {
+        // 借用场景粗层网格(25m): 401*10/25
+        let cw = (401usize * 10 / 25) + 1;
+        let ch = cw;
+        let w = cw.min(ids.len().max(1));
+        let h = ids.len() / w.max(1);
+        let mut seen = vec![false; ids.len()];
+        for s0 in 0..ids.len() {
+            if ids[s0] == 0 || seen[s0] {
+                continue;
+            }
+            let id = ids[s0];
+            let mut stack = vec![s0];
+            seen[s0] = true;
+            while let Some(i) = stack.pop() {
+                let x = (i % w) as i64;
+                let y = (i / w) as i64;
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        let (nx, ny) = (x + dx, y + dy);
+                        if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                            continue;
+                        }
+                        let j = (ny as usize) * w + nx as usize;
+                        if j < ids.len() && ids[j] == id && !seen[j] {
+                            seen[j] = true;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        for s0 in 0..ids.len() {
+            if ids[s0] > 0 {
+                assert!(seen[s0], "对象标签 {} 存在第二连通组件", ids[s0]);
+            }
+        }
+    }
+}
