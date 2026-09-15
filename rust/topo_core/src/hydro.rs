@@ -392,8 +392,9 @@ fn downsample_bounded(
         let s = ((i as f64 * coarse_res_m / native.resolution_m).round() as usize).min(total);
         let e = (((i + 1) as f64 * coarse_res_m / native.resolution_m).round() as usize)
             .min(total)
-            .max(s + 1);
-        (s, e)
+            .max(s + 1)
+            .min(total.max(s));
+        (s, e.min(total))
     };
     for cy in 0..ch {
         let (y0, y1) = edge(cy, native.height);

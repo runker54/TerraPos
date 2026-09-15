@@ -4,89 +4,9 @@
 
 mod common;
 
-// ---------------- Task 9: 模糊上中下隶属度 ----------------
-
-use topo_core::geomorphon::{Landform, MorphEvidence};
-use topo_core::slope_position::{classify_slope_positions, SlopePosition};
-
-fn neutral_morph(n: usize) -> MorphEvidence {
-    MorphEvidence {
-        form: vec![Landform::Flat; n],
-        upper: vec![0.0; n],
-        middle: vec![0.0; n],
-        lower: vec![0.0; n],
-        slope_deg: vec![5.0; n],
-        profile_curvature: vec![0.0; n],
-        plan_curvature: vec![0.0; n],
-        low_confidence: vec![false; n],
-    }
-}
-
-/// q=0.1/0.5/0.9 处隶属度排序正确; 中心平局取中部
-#[test]
-fn fuzzy_membership_orders_by_relative_position() {
-    let qs: Vec<f32> = vec![0.1, 0.5, 0.9];
-    let n = qs.len();
-    let morph = neutral_morph(n);
-    let m = classify_slope_positions(&qs, &morph, &vec![true; n]).unwrap();
-    assert_eq!(m.raw[0], SlopePosition::Lower, "q=0.1 应为下部");
-    assert_eq!(m.raw[1], SlopePosition::Middle, "q=0.5 中心应为中部(平局取中)");
-    assert_eq!(m.raw[2], SlopePosition::Upper, "q=0.9 应为上部");
-}
-
-/// 0.38/0.62 过渡带两侧隶属度连续(无跳变)
-#[test]
-fn fuzzy_membership_is_continuous_at_transitions() {
-    let qs: Vec<f32> = vec![0.37, 0.39, 0.61, 0.63];
-    let morph = neutral_morph(qs.len());
-    let m = classify_slope_positions(&qs, &morph, &vec![true; qs.len()]).unwrap();
-    for k in [0usize, 2] {
-        let d_upper = (m.upper[k] - m.upper[k + 1]).abs();
-        let d_lower = (m.lower[k] - m.lower[k + 1]).abs();
-        assert!(d_upper < 0.15, "上隶属度跨 0.62 跳变: {d_upper}");
-        assert!(d_lower < 0.15, "下隶属度跨 0.38 跳变: {d_lower}");
-    }
-}
-
-/// 形态证据可扭转接近的平局: 中部位置 + 强峰证据 -> 上部
-#[test]
-fn morphology_resolves_near_tie() {
-    let n = 1;
-    let mut morph = neutral_morph(n);
-    morph.upper[0] = 5.0; // 强峰证据
-    let m = classify_slope_positions(&[0.5f32], &morph, &[true]).unwrap();
-    assert_eq!(m.raw[0], SlopePosition::Upper, "强峰证据应扭转中部主导");
-}
-
-/// 置信度 = 最大隶属度 - 次大隶属度; 低置信折扣 0.6 不改变排序
-#[test]
-fn confidence_and_low_confidence_discount() {
-    let n = 2;
-    let qs = [0.9f32, 0.9];
-    let mut morph = neutral_morph(n);
-    let m = classify_slope_positions(&qs, &morph, &vec![true; n]).unwrap();
-    let mut s: Vec<f32> = vec![m.upper[0], m.middle[0], m.lower[0]];
-    s.sort_by(|a, b| b.partial_cmp(a).unwrap());
-    let expect = s[0] - s[1];
-    assert!((m.confidence[0] - expect).abs() < 1e-4, "置信度错误");
-    // 低置信(端点尺度) -> 乘 0.6
-    morph.low_confidence[1] = true;
-    let m2 = classify_slope_positions(&qs, &morph, &vec![true; n]).unwrap();
-    assert!((m2.confidence[1] - m.confidence[1] * 0.6).abs() < 1e-4);
-    assert_eq!(m2.raw[1], m.raw[0], "折扣不得改变排序");
-}
-
-/// q 无效(锚点缺失)时仅凭形态证据分类且置信度打折
-#[test]
-fn missing_geometry_falls_back_to_morphology() {
-    let n = 1;
-    let mut morph = neutral_morph(n);
-    morph.lower[0] = 1.0;
-    morph.form[0] = Landform::Pit;
-    let m = classify_slope_positions(&[f32::NAN], &morph, &[true]).unwrap();
-    assert_eq!(m.raw[0], SlopePosition::Lower, "仅形态证据时应为下部");
-    assert!(m.confidence[0] <= 0.6, "几何缺失置信度应打折");
-}
+use topo_core::fine_position::FinePositionEvidence;
+use topo_core::geomorphon::Landform;
+use topo_core::slope_position::{classify_fused_positions, FusedMemberships, FusedPositionInput, SlopePosition};
 
 // ---------------- Task 11: 编码组合与受约束清理 ----------------
 
@@ -120,13 +40,8 @@ fn compose_codes_basin_overrides_and_elevation_split() {
         },
         objects: vec![],
     };
-    let mut positions = topo_core::slope_position::Memberships {
-        upper: vec![0.0; n],
-        middle: vec![0.0; n],
-        lower: vec![0.0; n],
-        raw: vec![SlopePosition::Lower; n],
-        confidence: vec![0.5; n],
-    };
+    let mut positions = fused_stub(&vec![0.2; n], topo_core::geomorphon::Landform::Valley);
+    // 全部 Lower(fused stub 已然), 指定像元覆写 Upper/Middle/Lower
     // 上: index 2 丘陵 Upper / index 2+w 山地 Lower / index 2+2w 山地 Middle
     positions.raw[2] = SlopePosition::Upper;
     positions.raw[2 + 2 * w] = SlopePosition::Lower;
@@ -180,7 +95,8 @@ fn cleanup_never_crosses_ridge_barrier() {
     let spot = 20 * cw + mid;
     fc.terrain[spot] = 5;
     let before_ridge = fc.terrain.clone();
-    constrained_cleanup(&mut fc, &morph_low(&morph, ctx.coarse.len()), &units, &geom, &basin, ctx.shape, 1.0).unwrap();
+    let pos_low = fused_stub(&vec![0.5; ctx.coarse.len()], topo_core::geomorphon::Landform::Slope);
+    constrained_cleanup(&mut fc, &pos_low, &units, &geom, &basin, ctx.shape, 1.0).unwrap();
     // 斑要么保留要么并到同侧相邻类, 山脊另一侧像元不得被改成 5
     for y in 0..ctx.shape.height {
         for x in 0..cw {
@@ -196,20 +112,34 @@ fn cleanup_never_crosses_ridge_barrier() {
     }
 }
 
-fn morph_low(
-    morph: &topo_core::geomorphon::MorphEvidence,
-    n: usize,
-) -> topo_core::slope_position::Memberships {
-    let q: Vec<f32> = vec![0.5; n];
-    let m = topo_core::slope_position::classify_slope_positions(&q, morph, &vec![true; n]).unwrap();
-    m
+fn fused_stub(
+    q: &[f32],
+    form: topo_core::geomorphon::Landform,
+) -> FusedMemberships {
+    let n = q.len();
+    let fine = topo_core::fine_position::FinePositionEvidence {
+        normalized_tpi: vec![f32::NAN; n],
+        q_fine: vec![f32::NAN; n],
+        slope_deg: vec![10.0; n],
+        selected_radius_m: vec![f32::NAN; n],
+        fine_form: vec![form; n],
+        strong_upper: vec![false; n],
+        strong_lower: vec![false; n],
+    };
+    classify_fused_positions(FusedPositionInput {
+        q_hydro: q,
+        q_unit: q,
+        fine: &fine,
+        valid: &vec![true; n],
+    })
+    .unwrap()
 }
 
 /// 500 条确定性脊→谷轨迹在受约束清理后 >=95% 满足单调顺序
 #[test]
 fn traces_monotonic_after_constrained_cleanup() {
-    let (dem, _) = common::nested_ridges(401, 401, 10.0);
-    let (ctx, ridges, units, geom, morph) = full_chain(dem, 401, 401, 10.0);
+    let (dem, _) = common::nested_ridges(513, 513, 10.0);
+    let (ctx, ridges, units, geom, morph) = full_chain(dem, 513, 513, 10.0);
     let basin = detect_basins(
         &ctx.coarse,
         &ctx.valid,
@@ -222,9 +152,22 @@ fn traces_monotonic_after_constrained_cleanup() {
         &BasinConfig { tendency: BasinTendency::Standard, min_area_m2: 66_666.67 },
     )
     .unwrap();
-    let positions =
-        topo_core::slope_position::classify_slope_positions(&geom.q_hydro, &morph, &ctx.valid)
-            .unwrap();
+    let fine_stub = topo_core::fine_position::FinePositionEvidence {
+        normalized_tpi: vec![f32::NAN; ctx.coarse.len()],
+        q_fine: vec![f32::NAN; ctx.coarse.len()],
+        slope_deg: morph.slope_deg.clone(),
+        selected_radius_m: vec![f32::NAN; ctx.coarse.len()],
+        fine_form: morph.form.clone(),
+        strong_upper: vec![false; ctx.coarse.len()],
+        strong_lower: vec![false; ctx.coarse.len()],
+    };
+    let positions = classify_fused_positions(FusedPositionInput {
+        q_hydro: &geom.q_hydro,
+        q_unit: &geom.q_unit,
+        fine: &fine_stub,
+        valid: &ctx.valid,
+    })
+    .unwrap();
     let mut fc = compose_codes(&ctx.coarse, &ctx.valid, &basin, &positions, 500.0).unwrap();
     constrained_cleanup(&mut fc, &positions, &units, &geom, &basin, ctx.shape, 1.0).unwrap();
     let cw = ctx.shape.width;
@@ -354,4 +297,117 @@ fn upper_lower_contact_rate_below_one_percent() {
         contacts,
         total_edges
     );
+}
+
+// ---------------- Task 6: 三源融合与两证据门槛 ----------------
+
+
+fn fine_stub(n: usize, ntpi: f32, form: Landform) -> FinePositionEvidence {
+    FinePositionEvidence {
+        normalized_tpi: vec![ntpi; n],
+        q_fine: vec![0.5 + 0.25 * ntpi.tanh(); n],
+        slope_deg: vec![10.0; n],
+        selected_radius_m: vec![100.0; n],
+        fine_form: vec![form; n],
+        strong_upper: vec![ntpi >= 0.5; n],
+        strong_lower: vec![ntpi <= -0.5; n],
+    }
+}
+
+fn one(
+    qh: f32,
+    qu: f32,
+    qf: f32,
+    ntpi: f32,
+    form: topo_core::geomorphon::Landform,
+) -> topo_core::slope_position::FusedMemberships {
+    let mut f2 = fine_stub(1, ntpi, form);
+    f2.q_fine = vec![qf];
+    classify_fused_positions(FusedPositionInput {
+        q_hydro: &[qh],
+        q_unit: &[qu],
+        fine: &f2,
+        valid: &[true],
+    })
+    .unwrap()
+}
+
+/// 仅一个上指标 -> 坡中
+#[test]
+fn one_extreme_indicator_is_not_enough() {
+    let out = one(0.80, 0.52, 0.52, 0.10, Landform::Slope);
+    assert_eq!(out.raw[0], SlopePosition::Middle);
+    assert_eq!(out.corroboration_count[0], 1);
+}
+
+/// 两个上指标 -> 坡上
+#[test]
+fn two_upper_indicators_become_upper() {
+    let out = one(0.80, 0.72, 0.62, 0.10, Landform::Slope);
+    assert_eq!(out.raw[0], SlopePosition::Upper);
+    assert!(out.q_fused[0] >= 0.68);
+}
+
+/// 两个下指标 -> 坡下
+#[test]
+fn two_lower_indicators_become_lower() {
+    let out = one(0.30, 0.28, 0.35, -0.10, Landform::Slope);
+    assert_eq!(out.raw[0], SlopePosition::Lower);
+    assert!(out.q_fused[0] <= 0.32);
+}
+
+/// 冲突证据 -> 坡中
+#[test]
+fn conflicting_evidence_stays_middle() {
+    // q 高但形态为谷且 NTPI 负
+    let out = one(0.85, 0.75, 0.80, 0.10, Landform::Valley);
+    assert_eq!(out.raw[0], SlopePosition::Middle);
+}
+
+/// 缺一连续源 -> 权重重归一(缺失 q_unit 时结果仍确定)
+#[test]
+fn missing_source_renormalizes() {
+    let fine = fine_stub(1, 0.90, Landform::Peak);
+    let out = classify_fused_positions(FusedPositionInput {
+        q_hydro: &[0.80],
+        q_unit: &[f32::NAN],
+        fine: &fine,
+        valid: &[true],
+    })
+    .unwrap();
+    // q_fused = (0.80*0.45 + qf*0.20)/(0.65)
+    let qf = 0.5 + 0.25 * 0.9f32.tanh();
+    let expect = (0.80 * 0.45 + qf * 0.20) / 0.65;
+    assert!((out.q_fused[0] - expect).abs() < 1e-4, "{} vs {expect}", out.q_fused[0]);
+    assert_eq!(out.raw[0], SlopePosition::Upper); // qh>=0.65 + NTPI>=0.5 + Peak
+}
+
+/// 全源缺失 -> 坡中且零置信
+#[test]
+fn all_sources_missing_returns_middle_zero_confidence() {
+    let mut fine = fine_stub(1, 0.0, Landform::Flat);
+    fine.q_fine[0] = f32::NAN; // 三连续源全部缺失
+    let out = classify_fused_positions(FusedPositionInput {
+        q_hydro: &[f32::NAN],
+        q_unit: &[f32::NAN],
+        fine: &fine,
+        valid: &[true],
+    })
+    .unwrap();
+    assert_eq!(out.raw[0], SlopePosition::Middle);
+    assert_eq!(out.confidence[0], 0.0);
+}
+
+/// 缓冲长度不匹配 -> 明确报错
+#[test]
+fn mismatched_buffers_error() {
+    let fine = fine_stub(2, 0.0, Landform::Flat);
+    let err = classify_fused_positions(FusedPositionInput {
+        q_hydro: &[0.5],
+        q_unit: &[0.5, 0.5],
+        fine: &fine,
+        valid: &[true, true],
+    });
+    assert!(err.is_err());
+    assert!(err.unwrap_err().to_string().contains("q_hydro"));
 }

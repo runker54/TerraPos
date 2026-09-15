@@ -185,10 +185,11 @@ pub fn build_context(dem: Vec<f32>, w: u32, h: u32, res: f64) -> Context {
     // 米制边界映射, 与 hydro::downsample_bounded 完全一致
     let edge = |i: usize, total: usize| -> (usize, usize) {
         let s = ((i as f64 * coarse_res / native.resolution_m).round() as usize).min(total);
-        let e = ((((i + 1) as f64 * coarse_res / native.resolution_m).round() as usize)
-            .min(total))
-        .max(s + 1);
-        (s, e)
+        let e = (((i + 1) as f64 * coarse_res / native.resolution_m).round() as usize)
+            .min(total)
+            .max(s + 1)
+            .min(total.max(s));
+        (s, e.min(total))
     };
     let mut coarse = vec![0f32; cw * ch];
     let mut valid = vec![false; cw * ch];

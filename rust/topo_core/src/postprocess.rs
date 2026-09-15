@@ -7,7 +7,7 @@
 use crate::basin::BasinResult;
 use crate::error::Result;
 use crate::input::RasterShape;
-use crate::slope_position::{Memberships, SlopePosition};
+use crate::slope_position::{FusedMemberships, SlopePosition};
 use crate::slope_unit::{SlopeGeometry, SlopeUnits};
 
 /// 最终分类产品
@@ -25,7 +25,7 @@ pub fn compose_codes(
     elevation_m: &[f32],
     valid: &[bool],
     basin: &BasinResult,
-    positions: &Memberships,
+    positions: &FusedMemberships,
     hill_elevation_max_m: f32,
 ) -> Result<FinalClassification> {
     let n = elevation_m.len();
@@ -95,7 +95,7 @@ pub fn compose_codes(
 #[allow(clippy::too_many_arguments)]
 pub fn constrained_cleanup(
     result: &mut FinalClassification,
-    positions: &Memberships,
+    positions: &FusedMemberships,
     units: &SlopeUnits,
     geometry: &SlopeGeometry,
     basin: &BasinResult,
@@ -222,7 +222,7 @@ fn merge_small_patches(
 /// 脊→谷轨迹单调修正(三态 DP, 负对数隶属度代价)
 fn monotonic_trace_fix(
     result: &mut FinalClassification,
-    positions: &Memberships,
+    positions: &FusedMemberships,
     units: &SlopeUnits,
     geometry: &SlopeGeometry,
     basin: &BasinResult,
@@ -238,7 +238,7 @@ fn monotonic_trace_fix(
             _ => -1, // 0/1: 不参与
         }
     };
-    let membership = |positions: &Memberships, i: usize, s: usize| -> f32 {
+    let membership = |positions: &FusedMemberships, i: usize, s: usize| -> f32 {
         match s {
             2 => positions.upper[i],
             1 => positions.middle[i],

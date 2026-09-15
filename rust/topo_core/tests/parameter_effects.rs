@@ -268,12 +268,14 @@ fn hill_elevation_threshold_switches_classes() {
     let elev = vec![400.0f32, 400.0, 600.0, 600.0];
     let valid = vec![true; n];
     let basin = topo_core::basin::BasinResult::default();
-    let positions = topo_core::slope_position::Memberships {
+    let positions = topo_core::slope_position::FusedMemberships {
         upper: vec![0.0; n],
         middle: vec![0.0; n],
         lower: vec![1.0; n],
         raw: vec![topo_core::slope_position::SlopePosition::Lower; n],
         confidence: vec![1.0; n],
+        q_fused: vec![0.2; n],
+        corroboration_count: vec![2; n],
     };
     let fc = topo_core::postprocess::compose_codes(&elev, &valid, &basin, &positions, 500.0).unwrap();
     assert_eq!(fc.terrain[0], 5, "400m 应为丘陵下部");

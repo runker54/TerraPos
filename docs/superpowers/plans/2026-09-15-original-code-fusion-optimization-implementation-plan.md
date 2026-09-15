@@ -528,7 +528,7 @@ git commit -m "feat: recover native fine terrain with adaptive standardized tpi"
 - Consumes: native/upscaled `q_hydro`, `q_unit`, complete `FinePositionEvidence`, valid mask.
 - Produces: `classify_fused_positions(...) -> Result<FusedMemberships>`.
 
-- [ ] **Step 1: Write failing evidence-gate tests**
+- [x] **Step 1: Write failing evidence-gate tests**
 
 Test these exact cases: high `q_fused` with only one upper indicator stays middle; high `q_fused` with two upper indicators becomes upper; low `q_fused` with two lower indicators becomes lower; conflicting upper/lower evidence stays middle; missing one continuous source renormalizes remaining weights; missing all sources returns middle with zero confidence.
 
@@ -544,13 +544,13 @@ fn one_extreme_indicator_is_not_enough() {
 }
 ```
 
-- [ ] **Step 2: Run the focused red test**
+- [x] **Step 2: Run the focused red test**
 
 Run: `cd rust; cargo test --release --test classification evidence_gate`
 
 Expected: missing `classify_fused_positions`.
 
-- [ ] **Step 3: Define the fused input**
+- [x] **Step 3: Define the fused input**
 
 ```rust
 pub struct FusedPositionInput<'a> {
@@ -565,7 +565,7 @@ pub fn classify_fused_positions(input: FusedPositionInput<'_>) -> Result<FusedMe
 
 Validate every buffer length before classification. Return `CoreError::Invalid` naming the mismatched field.
 
-- [ ] **Step 4: Implement weighted fusion**
+- [x] **Step 4: Implement weighted fusion**
 
 For each finite source accumulate `(value, weight)` with weights `0.45`, `0.35`, `0.20` and divide by the accumulated weight. Store Float32 NoData only when no source is valid.
 
@@ -583,7 +583,7 @@ fn weighted_q(qh: f32, qu: f32, qf: f32) -> f32 {
 }
 ```
 
-- [ ] **Step 5: Implement corroborated extremes**
+- [x] **Step 5: Implement corroborated extremes**
 
 Count upper indicators `qh>=0.65`, `qu>=0.70`, `NTPI>=0.50`, and `fine.fine_form` in `Peak|Ridge|Shoulder|Spur`. Count lower indicators `qh<=0.35`, `qu<=0.30`, `NTPI<=-0.50`, and `fine.fine_form` in `Hollow|Footslope|Valley|Pit`. Assign upper only when `q_fused>=0.68`, upper count≥2, and lower count=0. Assign lower only when `q_fused<=0.32`, lower count≥2, and upper count=0. All other cells are middle.
 
@@ -597,11 +597,11 @@ middle = exp(-((q_fused-0.50)/0.26)^2) + 0.25*I(conflict or both counts<2)
 
 Normalize the three memberships. Confidence is maximum minus second maximum, reduced by 40% when a source is missing.
 
-- [ ] **Step 6: Remove the old single-q classifier**
+- [x] **Step 6: Remove the old single-q classifier**
 
 Delete `classify_slope_positions`; migrate every caller and test to the fused API. Do not keep an alternate legacy entry point.
 
-- [ ] **Step 7: Run and commit**
+- [x] **Step 7: Run and commit**
 
 Run: `cd rust; cargo test --release --test classification`
 

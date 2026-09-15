@@ -16,7 +16,7 @@ use crate::hydro::hand_to_stream;
 use crate::postprocess::{compose_codes, constrained_cleanup, FinalClassification};
 use crate::ridge::build_ridges;
 use crate::scale::{build_scale_pyramid, usable_scales, ScalePyramid};
-use crate::slope_position::{classify_slope_positions, SlopePosition};
+use crate::slope_position::{classify_fused_positions, FusedPositionInput, SlopePosition};
 use crate::slope_unit::{build_slope_geometry, build_slope_units};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -334,7 +334,23 @@ pub fn run_arrays(
         }
         q_smoothed = buf;
     }
-    let positions = classify_slope_positions(&q_smoothed, &morph, &coarse_valid)?;
+    // Task 10 前的粗层过渡: fine 证据以 NaN/粗形态 stub 传入,
+    // 融合退化为 q_hydro + q_unit 两源 + 形态指标
+    let fine_stub = crate::fine_position::FinePositionEvidence {
+        normalized_tpi: vec![f32::NAN; cn],
+        q_fine: vec![f32::NAN; cn],
+        slope_deg: morph.slope_deg.clone(),
+        selected_radius_m: vec![f32::NAN; cn],
+        fine_form: morph.form.clone(),
+        strong_upper: vec![false; cn],
+        strong_lower: vec![false; cn],
+    };
+    let positions = classify_fused_positions(FusedPositionInput {
+        q_hydro: &q_smoothed,
+        q_unit: &geom.q_unit,
+        fine: &fine_stub,
+        valid: &coarse_valid,
+    })?;
 
     // ---- 9 盆地 ----
     say(70.0, "盆地", "低平候选 + 对象检验 + 边界重建...")?;
@@ -491,10 +507,11 @@ fn coarse_average(
     let native = prepared.shape;
     let edge = |i: usize, total: usize| -> (usize, usize) {
         let s = ((i as f64 * coarse_res_m / native.resolution_m).round() as usize).min(total);
-        let e = ((((i + 1) as f64 * coarse_res_m / native.resolution_m).round() as usize)
-            .min(total))
-        .max(s + 1);
-        (s, e)
+        let e = (((i + 1) as f64 * coarse_res_m / native.resolution_m).round() as usize)
+            .min(total)
+            .max(s + 1)
+            .min(total.max(s));
+        (s, e.min(total))
     };
     let mut out = vec![0f32; cw * ch];
     let mut outv = vec![false; cw * ch];
