@@ -627,17 +627,17 @@ git commit -m "fix: require corroborated evidence for extreme slope positions"
 - Consumes: native `FusedMemberships`, upscaled coarse position/confidence, mountain-unit labels, ridge/valley/basin barriers, native shape.
 - Produces: `refine_native_positions(...) -> Result<usize>` and repaired terrain codes.
 
-- [ ] **Step 1: Write red native-object tests**
+- [x] **Step 1: Write red native-object tests**
 
 Assert an 8 m-prominence, 75 m-radius hill changes the coarse classification inside its expected mask; a 1.5 m, 30 m-radius mound does not create an independent patch; refinement cannot cross an upscaled ridge or stream; and upper/lower direct four-neighbour contacts outside barriers are ≤1% of all class boundaries.
 
-- [ ] **Step 2: Run and verify failure**
+- [x] **Step 2: Run and verify failure**
 
 Run: `cd rust; cargo test --release --test fine_position native_refinement; cargo test --release --test classification upper_lower_contact`
 
 Expected: unresolved `refine_native_positions` or contact-rate assertion failure.
 
-- [ ] **Step 3: Implement candidate refinement**
+- [x] **Step 3: Implement candidate refinement**
 
 ```rust
 pub fn refine_native_positions(
@@ -652,7 +652,7 @@ A cell may differ from the upscaled coarse position when `coarse_confidence<0.55
 
 Change `compose_codes` and `constrained_cleanup` to consume `&FusedMemberships`. Delete imports and signatures using the retired `Memberships` type.
 
-- [ ] **Step 4: Insert middle separators**
+- [x] **Step 4: Insert middle separators**
 
 Scan each horizontal and vertical valid neighbour pair. When one code is upper (`3|6`) and the other lower (`5|8`) and neither cell is a barrier, change the lower-confidence endpoint to the matching middle code (`4|7`). Iterate until no change or four passes. The hill/mountain zone is taken from the endpoint’s existing code, so this operation cannot cross the 500 m boundary.
 
@@ -662,7 +662,7 @@ fn middle_code(code: u8) -> u8 {
 }
 ```
 
-- [ ] **Step 5: Run and commit**
+- [x] **Step 5: Run and commit**
 
 Run: `cd rust; cargo test --release --test fine_position; cargo test --release --test classification`
 

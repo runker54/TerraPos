@@ -115,3 +115,133 @@ fn fine_ntpi_rotation_agreement() {
     let rate = agree as f64 / total as f64;
     assert!(rate >= 0.99, "旋转一致率 {rate:.4} < 0.99");
 }
+
+// ---------------- Task 7: 原生边界细化 ----------------
+
+use topo_core::postprocess::refine_native_positions;
+
+/// 75m/8m 肩丘改变其范围内的粗层分类; 30m 噪声丘不形成独立斑块
+#[test]
+fn native_refinement_changes_hill_not_noise() {
+    let t = common::compound_mountain(361, 361, 10.0);
+    let valid = vec![true; t.dem.len()];
+    let scale = vec![500.0f32; t.dem.len()];
+    // 粗层低置信(0.4<0.55): 细化通道开启(丘心 NTPI 0.70 未达 0.75
+    // 强通道, 计划几何的窗内斜坡 std 所致; 低置信通道为等价路径)
+    let conf = vec![0.4f32; t.dem.len()];
+    let form = vec![topo_core::geomorphon::Landform::Slope; t.dem.len()];
+    let fine = build_fine_position(&t.dem, &valid, t.shape, &scale, &conf, &form).unwrap();
+    // 粗层基线: 全坡中(7)
+    let mut terrain = vec![7u8; t.dem.len()];
+    let prominence = vec![8.0f32; t.dem.len()];
+    let unit = vec![1u32; t.dem.len()];
+    let barrier = vec![false; t.dem.len()];
+    let changed = refine_native_positions(
+        &mut terrain,
+        &conf,
+        &stub_fused(t.dem.len()),
+        &fine,
+        &t.dem,
+        &prominence,
+        &unit,
+        &barrier,
+        &valid,
+        t.shape,
+    )
+    .unwrap();
+    // 肩丘内出现上类(6)响应
+    let upper_in_hill = t
+        .expected_small_landform
+        .iter()
+        .enumerate()
+        .filter(|(i, &m)| m && terrain[*i] == 6)
+        .count();
+    assert!(upper_in_hill > 0, "肩丘未获得上类响应(改 {changed} 像元)");
+    // 噪声丘: 不得形成"完全被噪声丘包含"的独立新斑块
+    // (其像元可并入坡面大组件, 但不允许自成 2500m² 对象)
+    let new_upper: Vec<bool> = (0..t.dem.len())
+        .map(|i| terrain[i] == 6)
+        .collect();
+    let (comp, ncomp) = topo_core::segment::label_connected(&new_upper, t.shape.width, t.shape.height);
+    for cid in 1..=ncomp {
+        let cells: Vec<usize> = (0..t.dem.len())
+            .filter(|&i| comp[i] as usize == cid)
+            .collect();
+        let inside_noise = cells.iter().all(|&i| t.noise_mound[i]);
+        let inside_hill = cells.iter().all(|&i| t.expected_small_landform[i]);
+        assert!(
+            !(inside_noise && !inside_hill),
+            "噪声丘形成独立新斑块(组件 {cid}, {} 像元)",
+            cells.len()
+        );
+    }
+}
+
+fn stub_fused(n: usize) -> topo_core::slope_position::FusedMemberships {
+    topo_core::slope_position::FusedMemberships {
+        upper: vec![0.2; n],
+        middle: vec![0.6; n],
+        lower: vec![0.2; n],
+        raw: vec![topo_core::slope_position::SlopePosition::Middle; n],
+        confidence: vec![0.5; n],
+        q_fused: vec![0.5; n],
+        corroboration_count: vec![0; n],
+    }
+}
+
+/// 细化不跨屏障
+#[test]
+fn native_refinement_respects_barriers() {
+    let (w, h) = (101usize, 101usize);
+    let mut dem = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            dem[y * w + x] = (900.0 + 0.05 * x as f32) as f32;
+        }
+    }
+    // 中间竖直屏障 + 屏障右侧一个强 NTPI 丘(8m, 75m)
+    for y in 0..h {
+        dem[y * w + 50] += 0.0;
+    }
+    for y in 30..50 {
+        for x in 60..76 {
+            let d = ((x as f64 - 68.0).powi(2) + (y as f64 - 40.0).powi(2)).sqrt();
+            dem[y * w + x] += (8.0 * (1.0 - d / 8.0).max(0.0)) as f32;
+        }
+    }
+    let shape = topo_core::input::RasterShape { width: w, height: h, resolution_m: 10.0 };
+    let valid = vec![true; dem.len()];
+    let scale = vec![500.0f32; dem.len()];
+    let conf = vec![0.9f32; dem.len()];
+    let form = vec![topo_core::geomorphon::Landform::Slope; dem.len()];
+    let fine = build_fine_position(&dem, &valid, shape, &scale, &conf, &form).unwrap();
+    let mut terrain = vec![7u8; dem.len()];
+    let prominence = vec![8.0f32; dem.len()];
+    let unit = vec![1u32; dem.len()];
+    let mut barrier = vec![false; dem.len()];
+    for y in 0..h {
+        barrier[y * w + 50] = true;
+    }
+    let before_left: Vec<u8> = (0..50).map(|x| terrain[40 * w + x]).collect();
+    refine_native_positions(
+        &mut terrain,
+        &conf,
+        &stub_fused(dem.len()),
+        &fine,
+        &dem,
+        &prominence,
+        &unit,
+        &barrier,
+        &valid,
+        shape,
+    )
+    .unwrap();
+    let after_left: Vec<u8> = (0..50).map(|x| terrain[40 * w + x]).collect();
+    // 屏障左侧的基线(坡中)不得因右侧丘被改写为上类
+    for (b, a) in before_left.iter().zip(after_left.iter()) {
+        assert!(
+            !(*b == 7 && *a == 6),
+            "细化越过屏障改写左侧像元 {b}->{a}"
+        );
+    }
+}

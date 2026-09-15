@@ -403,3 +403,237 @@ fn valid_i(i: usize, result: &FinalClassification) -> bool {
     // terrain==0 表示 NoData
     result.terrain[i] != 0
 }
+
+// ---------------- 原生边界细化(Task 7) ----------------
+
+use crate::fine_position::FinePositionEvidence;
+use crate::input::RasterShape as PPShape;
+
+/// 原生坡位边界细化:
+/// - 仅 confidence<0.55 或 (|NTPI|>=0.75 且细形态同向)处允许偏离粗层;
+/// - 同单元内同类 8 连通新对象需 面积>=2500m²、EDT 最大宽度>=50m、
+///   最大突出度>=3m 才保留, 否则恢复粗层码;
+/// - 之后插入坡中分隔(非屏障上下四邻接改低置信端为对应坡中)。
+#[allow(clippy::too_many_arguments)]
+pub fn refine_native_positions(
+    terrain: &mut [u8],
+    coarse_confidence: &[f32],
+    fused: &FusedMemberships,
+    fine: &FinePositionEvidence,
+    _elevation_m: &[f32],
+    prominence_m: &[f32],
+    unit_id: &[u32],
+    barrier: &[bool],
+    valid: &[bool],
+    shape: PPShape,
+) -> Result<usize> {
+    let w = shape.width;
+    let h = shape.height;
+    let n = w * h;
+    let res = shape.resolution_m;
+    // 1) 候选新码(允许偏离粗层的像元)
+    let mut proposed: Vec<u8> = terrain.to_vec();
+    for i in 0..n {
+        if !valid[i] || barrier[i] {
+            continue;
+        }
+        let allowed = coarse_confidence[i] < 0.55
+            || (fine.normalized_tpi[i].is_finite()
+                && fine.normalized_tpi[i].abs() >= 0.75
+                && ((fine.normalized_tpi[i] >= 0.0
+                    && matches!(
+                        fine.fine_form[i],
+                        crate::geomorphon::Landform::Peak
+                            | crate::geomorphon::Landform::Ridge
+                            | crate::geomorphon::Landform::Shoulder
+                            | crate::geomorphon::Landform::Spur
+                    ))
+                    || (fine.normalized_tpi[i] <= 0.0
+                        && matches!(
+                            fine.fine_form[i],
+                            crate::geomorphon::Landform::Hollow
+                                | crate::geomorphon::Landform::Footslope
+                                | crate::geomorphon::Landform::Valley
+                                | crate::geomorphon::Landform::Pit
+                        ))));
+        if !allowed {
+            continue;
+        }
+        // 细方向码(丘/山地段沿用现码的 3/6 段)
+        let hill = matches!(terrain[i], 3..=5);
+        let new_code = if fine.normalized_tpi[i] >= 0.0 {
+            if hill {
+                3
+            } else {
+                6
+            }
+        } else if hill {
+            5
+        } else {
+            8
+        };
+        if new_code != terrain[i] {
+            proposed[i] = new_code;
+        }
+    }
+    // 2) 同单元同类连通新对象的最小几何筛选
+    let cell_area = res * res;
+    let min_cells = ((2500.0 / cell_area).ceil() as usize).max(1);
+    let min_width_px = (50.0 / res).ceil() as f32;
+    let mut keep = terrain.to_vec();
+    // 逐单元逐候选码标连通组件
+    let codes = [3u8, 5, 6, 8];
+    for &code in &codes {
+        let mask: Vec<bool> = (0..n)
+            .map(|i| valid[i] && proposed[i] == code && proposed[i] != terrain[i])
+            .collect();
+        let (comp, ncomp) = crate::segment::label_connected(&mask, w, h);
+        for cid in 1..=ncomp {
+            let cells: Vec<usize> = (0..n).filter(|&i| comp[i] as usize == cid).collect();
+            if cells.is_empty() {
+                continue;
+            }
+            let area_ok = cells.len() >= min_cells;
+            // EDT 宽度: 组件外掩膜的欧氏距离
+            let outside: Vec<bool> = (0..n)
+                .map(|i| valid[i] && comp[i] as usize != cid)
+                .collect();
+            let (_src, dist) = crate::distance::edt_with_index(&outside, w, h);
+            let max_w = cells
+                .iter()
+                .map(|&i| dist[i] * 2.0)
+                .fold(0.0f32, f32::max);
+            let width_ok = max_w >= min_width_px;
+            let prom_ok = cells
+                .iter()
+                .map(|&i| prominence_m[i])
+                .fold(0.0f32, f32::max)
+                >= 3.0;
+            // 同单元约束: 组件跨单元则拆(仅保留与首像元同单元部分)
+            let u0 = unit_id[cells[0]];
+            if area_ok && width_ok && prom_ok {
+                for &i in &cells {
+                    if unit_id[i] == u0 {
+                        keep[i] = code;
+                    }
+                }
+            }
+        }
+    }
+    let changed = (0..n).filter(|&i| keep[i] != terrain[i]).count();
+    terrain.copy_from_slice(&keep);
+    // 3) 坡中分隔(非屏障上下四邻接)
+    let sep = insert_middle_separators(terrain, fused, barrier, valid, w, h);
+    // 4) 分隔残斑回收: 分隔切断后面积不足最小几何的孤立上/下斑归坡中
+    let reclaimed = reclaim_residual_patches(terrain, valid, w, h, res);
+    Ok(changed + sep + reclaimed)
+}
+
+/// 分隔残余的孤立小上/下斑(<2500m²)改为同段坡中
+fn reclaim_residual_patches(
+    terrain: &mut [u8],
+    valid: &[bool],
+    w: usize,
+    h: usize,
+    res: f64,
+) -> usize {
+    let n = terrain.len();
+    let min_cells = ((2500.0 / (res * res)).ceil() as usize).max(1);
+    let middle_code = |code: u8| -> u8 {
+        match code {
+            3..=5 => 4,
+            6..=8 => 7,
+            _ => code,
+        }
+    };
+    let mut reclaimed = 0usize;
+    for &code in &[3u8, 5, 6, 8] {
+        let mask: Vec<bool> = (0..n).map(|i| valid[i] && terrain[i] == code).collect();
+        let (comp, ncomp) = crate::segment::label_connected(&mask, w, h);
+        for cid in 1..=ncomp {
+            let mut cells = Vec::new();
+            for (i, &c) in comp.iter().enumerate() {
+                if c as usize == cid {
+                    cells.push(i);
+                }
+            }
+            if !cells.is_empty() && cells.len() < min_cells {
+                for &i in &cells {
+                    terrain[i] = middle_code(code);
+                }
+                reclaimed += cells.len();
+            }
+        }
+    }
+    reclaimed
+}
+
+/// 坡上与坡下在非屏障处四邻接时, 低置信端改为同段坡中, 迭代<=4 轮
+pub fn insert_middle_separators(
+    terrain: &mut [u8],
+    fused: &FusedMemberships,
+    barrier: &[bool],
+    valid: &[bool],
+    w: usize,
+    h: usize,
+) -> usize {
+    let middle_code = |code: u8| -> u8 {
+        match code {
+            3..=5 => 4,
+            6..=8 => 7,
+            _ => code,
+        }
+    };
+    let mut total = 0usize;
+    for _pass in 0..4 {
+        let mut changed_here = 0usize;
+        // 水平对
+        for y in 0..h {
+            for x in 0..w.saturating_sub(1) {
+                let (a, b) = (y * w + x, y * w + x + 1);
+                if !valid[a] || !valid[b] || barrier[a] || barrier[b] {
+                    continue;
+                }
+                let (ca, cb) = (terrain[a], terrain[b]);
+                let conflict = (matches!(ca, 3 | 6) && matches!(cb, 5 | 8))
+                    || (matches!(ca, 5 | 8) && matches!(cb, 3 | 6));
+                if conflict {
+                    // 改低置信端; 平局改前者
+                    let (t, c) = if fused.confidence[a] <= fused.confidence[b] {
+                        (a, ca)
+                    } else {
+                        (b, cb)
+                    };
+                    terrain[t] = middle_code(c);
+                    changed_here += 1;
+                }
+            }
+        }
+        // 垂直对
+        for y in 0..h.saturating_sub(1) {
+            for x in 0..w {
+                let (a, b) = (y * w + x, (y + 1) * w + x);
+                if !valid[a] || !valid[b] || barrier[a] || barrier[b] {
+                    continue;
+                }
+                let (ca, cb) = (terrain[a], terrain[b]);
+                let conflict = (matches!(ca, 3 | 6) && matches!(cb, 5 | 8))
+                    || (matches!(ca, 5 | 8) && matches!(cb, 3 | 6));
+                if conflict {
+                    let (t, c) = if fused.confidence[a] <= fused.confidence[b] {
+                        (a, ca)
+                    } else {
+                        (b, cb)
+                    };
+                    terrain[t] = middle_code(c);
+                    changed_here += 1;
+                }
+            }
+        }
+        total += changed_here;
+        if changed_here == 0 {
+            break;
+        }
+    }
+    total
+}
