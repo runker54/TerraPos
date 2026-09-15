@@ -204,7 +204,7 @@ git commit -m "test: capture fine terrain and basin structure failures"
 - Consumes: `HydroModel.flow_to`, `HydroModel.streams[0]`, `RasterShape`.
 - Produces: `label_stream_reaches(...) -> Result<StreamReachNetwork>` and `HydroModel.reaches`.
 
-- [ ] **Step 1: Write a Y-shaped river-network test**
+- [x] **Step 1: Write a Y-shaped river-network test**
 
 Use a 7×7 hand-built `flow_to` grid with two tributaries joining one trunk. Assert three non-node reaches, one confluence node, distinct upstream `contributing_reach_id`, and deterministic IDs after horizontal mirroring and inverse remapping.
 
@@ -220,13 +220,13 @@ fn y_network_is_split_at_confluence() {
 }
 ```
 
-- [ ] **Step 2: Run the test and verify failure**
+- [x] **Step 2: Run the test and verify failure**
 
 Run: `cd rust; cargo test --release --test hydrology y_network_is_split_at_confluence`
 
 Expected: unresolved `label_stream_reaches`.
 
-- [ ] **Step 3: Implement reach segmentation**
+- [x] **Step 3: Implement reach segmentation**
 
 Add `pub reaches: StreamReachNetwork` to `HydroModel`. For each stream cell count upstream stream neighbours `j` satisfying `flow_to[j] == i`. Mark a node when upstream count differs from one or its downstream stream cell has upstream count greater than one. Traverse unlabelled stream cells downstream until a node or existing reach; assign a new monotonically increasing ID to the traversed segment. Node cells retain `reach_id=0`.
 
@@ -303,17 +303,17 @@ pub fn label_stream_reaches(
 
 `contributing_reach_id` is assigned by downstream memoization: a non-stream cell inherits the first nonzero reach reached along `flow_to`; an outlet with no reach stays zero.
 
-- [ ] **Step 4: Attach reaches in `build_hydro`**
+- [x] **Step 4: Attach reaches in `build_hydro`**
 
 Call `label_stream_reaches` after nested masks are constructed, using the finest stream. Ensure invalid cells have all-zero reach fields.
 
-- [ ] **Step 5: Run focused and full hydrology tests**
+- [x] **Step 5: Run focused and full hydrology tests**
 
 Run: `cd rust; cargo test --release --test hydrology`
 
 Expected: the Y-network, nesting, route, and HAND tests all pass.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```powershell
 git add rust/topo_core/src/hydro.rs rust/topo_core/tests/hydrology.rs

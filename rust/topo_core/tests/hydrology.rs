@@ -206,3 +206,98 @@ fn routing_skips_nodata_border() {
         }
     }
 }
+
+// ---------------- Task 2: 河网 reach 分段 ----------------
+
+use topo_core::hydro::label_stream_reaches;
+
+/// Y 形河网: 两条支流 + 一条干流 = 3 条 reach, 1 个汇流节点,
+/// 两条支流上游贡献区不同
+#[test]
+fn y_network_is_split_at_confluence() {
+    let (flow_to, stream, shape) = common::y_stream_network();
+    let valid = vec![true; flow_to.len()];
+    let net = label_stream_reaches(&flow_to, &stream, &valid, shape).unwrap();
+    assert_eq!(net.reach_count, 3, "应拆出 3 条 reach");
+    assert_eq!(
+        net.node_mask.iter().filter(|&&v| v).count(),
+        1,
+        "应恰有 1 个汇流节点"
+    );
+    // 支流 A 源头 (3,0) 与支流 B 源头 (1,0) 的贡献区不同
+    let a = net.contributing_reach_id[0 * 7 + 3];
+    let b = net.contributing_reach_id[0 * 7 + 1];
+    assert_ne!(a, b, "两条支流贡献区必须不同");
+    assert!(a > 0 && b > 0, "贡献区必须非零: {a} {b}");
+}
+
+/// 镜像后 reach 编号确定性: 河道拓扑相同则 reach 数与节点数一致
+#[test]
+fn mirrored_network_reach_count_matches() {
+    let (flow_to, stream, shape) = common::y_stream_network();
+    let w = shape.width;
+    // 水平镜像: (x,y) -> (w-1-x, y)
+    let mirror = |v: &Vec<u32>, is_stream: &Vec<bool>| -> (Vec<u32>, Vec<bool>) {
+        let mut f2 = vec![u32::MAX; v.len()];
+        let mut s2 = vec![false; v.len()];
+        for y in 0..shape.height {
+            for x in 0..w {
+                let i = y * w + x;
+                let j = y * w + (w - 1 - x);
+                s2[j] = is_stream[i];
+                if v[i] != u32::MAX {
+                    let tx = v[i] as usize % w;
+                    let ty = v[i] as usize / w;
+                    f2[j] = (ty * w + (w - 1 - tx)) as u32;
+                }
+            }
+        }
+        (f2, s2)
+    };
+    let (f2, s2) = mirror(&flow_to, &stream);
+    let valid = vec![true; flow_to.len()];
+    let n1 = label_stream_reaches(&flow_to, &stream, &valid, shape).unwrap();
+    let n2 = label_stream_reaches(&f2, &s2, &valid, shape).unwrap();
+    assert_eq!(n1.reach_count, n2.reach_count);
+    assert_eq!(
+        n1.node_mask.iter().filter(|&&v| v).count(),
+        n2.node_mask.iter().filter(|&&v| v).count()
+    );
+}
+
+/// 非河网像元沿 flow_to 继承首个非零 reach; 孤立出口贡献区为 0
+#[test]
+fn contributing_labels_follow_flow_path() {
+    let (flow_to, stream, shape) = common::y_stream_network();
+    let valid = vec![true; flow_to.len()];
+    let net = label_stream_reaches(&flow_to, &stream, &valid, shape).unwrap();
+    // 干流出口 (3,6) 是河网: reach_id 非零
+    assert!(net.reach_id[6 * 7 + 3] > 0);
+    // 远离河网的坡面像元 (0,0) 沿 flow_to(u32::MAX) 无下游 -> 贡献区 0
+    assert_eq!(net.contributing_reach_id[0], 0);
+}
+
+/// build_hydro 集成: 真实粗层水文的 reaches 非空且河网像元均有 reach 或节点标记
+#[test]
+fn build_hydro_populates_reaches() {
+    let (dem, _) = common::v_valley(401, 401, 10.0);
+    let prepared = topo_core::input::prepare_values(
+        dem,
+        common::meta_with_keys(401, 401, 10.0, 1, 9001),
+        &Default::default(),
+    )
+    .unwrap();
+    let model = build_hydro(&prepared, &cfg()).unwrap();
+    assert!(model.reaches.reach_count >= 1, "应至少有 1 条 reach");
+    let stream_cells = model.streams[0].iter().filter(|&&b| b).count();
+    let labeled = model
+        .streams[0]
+        .iter()
+        .zip(model.reaches.reach_id.iter())
+        .filter(|(&s, &r)| s && (r > 0 || model.reaches.node_mask.len() > 0))
+        .count();
+    assert!(
+        labeled >= stream_cells / 2,
+        "河网像元 reach 标记覆盖不足: {labeled}/{stream_cells}"
+    );
+}

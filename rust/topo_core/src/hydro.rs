@@ -154,7 +154,120 @@ pub struct HydroModel {
     pub streams: [Vec<bool>; 4],
     /// 0=非河网, 1..=4=该像元达到的最细->最粗嵌套等级
     pub stream_level: Vec<u8>,
+    /// 河网 reach 分段与贡献区(最细河网)
+    pub reaches: StreamReachNetwork,
     pub shape: RasterShape,
+}
+
+/// 河网 reach 网络: 汇流节点分段 + 上游贡献区标签
+#[derive(Debug, Clone, Default)]
+pub struct StreamReachNetwork {
+    /// 河网像元的 reach 编号(节点为 0)
+    pub reach_id: Vec<u32>,
+    /// 汇流节点掩膜
+    pub node_mask: Vec<bool>,
+    /// 全图像元沿 flow_to 首次到达的 reach(无则 0)
+    pub contributing_reach_id: Vec<u32>,
+    pub reach_count: u32,
+}
+
+/// 河网 reach 分段:
+/// - 上游河网邻居数 > 1 的像元是汇流节点;
+/// - 节点、源头、出口之间的连续河道为一条 reach;
+/// - 非河网像元沿 flow_to 继承首个非零 reach(下游记忆化)。
+pub fn label_stream_reaches(
+    flow_to: &[u32],
+    stream: &[bool],
+    valid: &[bool],
+    shape: RasterShape,
+) -> Result<StreamReachNetwork> {
+    let n = shape.width * shape.height;
+    if flow_to.len() != stream.len() || stream.len() != valid.len() {
+        return Err(CoreError::Invalid("河网 reach 输入长度不一致".into()));
+    }
+    if flow_to.len() != n {
+        return Err(CoreError::Invalid("河网 reach 长度与网格不一致".into()));
+    }
+    let mut upstream_count = vec![0u8; n];
+    let mut upstream_has_node = vec![false; n];
+    for i in 0..n {
+        if !valid[i] || !stream[i] {
+            continue;
+        }
+        let t = flow_to[i] as usize;
+        if t < n && t != i && stream[t] && valid[t] {
+            upstream_count[t] = upstream_count[t].saturating_add(1);
+        }
+    }
+    let node_mask: Vec<bool> = (0..n)
+        .map(|i| valid[i] && stream[i] && upstream_count[i] > 1)
+        .collect();
+    for i in 0..n {
+        if node_mask[i] {
+            let t = flow_to[i] as usize;
+            if t < n && t != i && stream[t] {
+                upstream_has_node[t] = true;
+            }
+        }
+    }
+    let mut reach_id = vec![0u32; n];
+    let mut reach_count = 0u32;
+    let starts: Vec<usize> = (0..n)
+        .filter(|&i| {
+            valid[i]
+                && stream[i]
+                && !node_mask[i]
+                && (upstream_count[i] == 0 || upstream_has_node[i])
+        })
+        .collect();
+    for start in starts.into_iter().chain(0..n) {
+        if !valid[start] || !stream[start] || node_mask[start] || reach_id[start] != 0 {
+            continue;
+        }
+        reach_count += 1;
+        let mut cur = start;
+        loop {
+            if !valid[cur] || !stream[cur] || node_mask[cur] || reach_id[cur] != 0 {
+                break;
+            }
+            reach_id[cur] = reach_count;
+            let next = flow_to[cur] as usize;
+            if next >= n || next == cur || !stream[next] || node_mask[next] {
+                break;
+            }
+            cur = next;
+        }
+    }
+    let mut contributing_reach_id = reach_id.clone();
+    let mut solved: Vec<bool> = reach_id.iter().map(|&r| r != 0).collect();
+    for start in 0..n {
+        if !valid[start] || solved[start] {
+            continue;
+        }
+        let mut path: Vec<usize> = Vec::new();
+        let mut cur = start;
+        let resolved_id = loop {
+            if solved[cur] {
+                break contributing_reach_id[cur];
+            }
+            path.push(cur);
+            let next = flow_to[cur] as usize;
+            if next >= n || next == cur || !valid[next] || path.len() > n {
+                break 0;
+            }
+            cur = next;
+        };
+        for i in path {
+            contributing_reach_id[i] = resolved_id;
+            solved[i] = true;
+        }
+    }
+    Ok(StreamReachNetwork {
+        reach_id,
+        node_mask,
+        contributing_reach_id,
+        reach_count,
+    })
 }
 
 /// 构建水文模型: 米制下采样(valid-aware 最小/均值混合) -> 有界 Priority-Flood
@@ -219,6 +332,36 @@ pub fn build_hydro(prepared: &PreparedDem, cfg: &HydroConfig) -> Result<HydroMod
         })
         .collect();
 
+    // reach 分段(最细河网; 粗层无效像元不参与)
+    let coarse_valid: Vec<bool> = (0..shape.width * shape.height)
+        .map(|i| {
+            // routed 用 fill_value 填充无效区 -> 无效区有伪流路;
+            // 仅当原始粗层有效时参与 reach
+            let y = i / shape.width;
+            let x = i % shape.width;
+            let s = ((y as f64 * cfg.coarse_res_m / native.resolution_m).round() as usize)
+                .min(native.height.saturating_sub(1));
+            let e = (((y + 1) as f64 * cfg.coarse_res_m / native.resolution_m).round() as usize)
+                .min(native.height)
+                .max(s + 1);
+            let s2 = ((x as f64 * cfg.coarse_res_m / native.resolution_m).round() as usize)
+                .min(native.width.saturating_sub(1));
+            let e2 = (((x + 1) as f64 * cfg.coarse_res_m / native.resolution_m).round() as usize)
+                .min(native.width)
+                .max(s2 + 1);
+            let mut any = false;
+            for yy in s..e {
+                for xx in s2..e2 {
+                    if prepared.valid[yy * native.width + xx] {
+                        any = true;
+                    }
+                }
+            }
+            any
+        })
+        .collect();
+    let reaches = label_stream_reaches(&fr.flow_to, &streams[0], &coarse_valid, shape)?;
+
     Ok(HydroModel {
         conditioned: fr.filled,
         conditioning_depth,
@@ -228,6 +371,7 @@ pub fn build_hydro(prepared: &PreparedDem, cfg: &HydroConfig) -> Result<HydroMod
         deep_sink: fr.is_deep_sink,
         streams,
         stream_level,
+        reaches,
         shape,
     })
 }
