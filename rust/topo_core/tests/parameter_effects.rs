@@ -238,7 +238,7 @@ fn low_relief_threshold_changes_relative_position() {
         )
         .unwrap();
         let s: f64 = geom
-            .relative_position
+            .q_hydro
             .iter()
             .copied()
             .filter(|v| v.is_finite())

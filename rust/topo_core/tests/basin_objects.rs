@@ -93,7 +93,7 @@ fn detect_with_sub(scene: &(Vec<f32>, topo_core::input::RasterShape), min_area: 
         let mut qfinite = 0usize;
         let mut low_hand = 0usize;
         for i in 0..ctx.coarse.len() {
-            let q = geom.relative_position[i];
+            let q = geom.q_hydro[i];
             if q.is_finite() {
                 qfinite += 1;
                 qmin = qmin.min(q);
