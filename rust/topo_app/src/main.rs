@@ -163,6 +163,15 @@ enum Layer {
     Hand,
     RelativePosition,
     BasinMask,
+    StreamReach,
+    MountainUnit,
+    FineNtpi,
+    QFused,
+    QHydro,
+    QUnit,
+    BasinClosed,
+    BasinOpen,
+    BasinObjectId,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -422,7 +431,7 @@ struct App {
     stats: Vec<StatRow>,
     tex_terrain: Option<egui::TextureHandle>,
     tex_sub: Option<egui::TextureHandle>,
-    tex_extra: [Option<egui::TextureHandle>; 5],
+    tex_extra: [Option<egui::TextureHandle>; 13],
     tex_dem: Option<egui::TextureHandle>,
     tex_dem_shade: Option<egui::TextureHandle>,
     dem_rx: Option<Receiver<WorkerMsg>>,
@@ -453,7 +462,9 @@ impl App {
             stats: Vec::new(),
             tex_terrain: None,
             tex_sub: None,
-            tex_extra: [None, None, None, None, None],
+            tex_extra: [
+                None, None, None, None, None, None, None, None, None, None, None, None, None,
+            ],
             tex_dem: None,
             tex_dem_shade: None,
             dem_rx: None,
@@ -938,8 +949,16 @@ impl App {
                     (Layer::Confidence, "置信度", "terrain_confidence.tif", 0usize),
                     (Layer::AdaptiveScale, "尺度 R*", "diagnostics/adaptive_scale_m.tif", 1),
                     (Layer::Hand, "HAND", "diagnostics/hand_m.tif", 2),
-                    (Layer::RelativePosition, "相对位置 q", "diagnostics/relative_position.tif", 3),
+                    (Layer::QFused, "融合位置 q", "diagnostics/q_fused.tif", 3),
                     (Layer::BasinMask, "盆地", "diagnostics/basin_mask.tif", 4),
+                    (Layer::FineNtpi, "细 NTPI", "diagnostics/normalized_tpi_fine.tif", 5),
+                    (Layer::QHydro, "q_hydro", "diagnostics/q_hydro.tif", 6),
+                    (Layer::QUnit, "q_unit", "diagnostics/q_unit.tif", 7),
+                    (Layer::StreamReach, "河段 reach", "diagnostics/stream_reach.tif", 8),
+                    (Layer::MountainUnit, "山体单元", "diagnostics/mountain_unit.tif", 9),
+                    (Layer::BasinClosed, "闭合盆候选", "diagnostics/basin_closed_candidate.tif", 10),
+                    (Layer::BasinOpen, "宽谷候选", "diagnostics/basin_open_valley_candidate.tif", 11),
+                    (Layer::BasinObjectId, "盆地对象", "diagnostics/basin_object_id.tif", 12),
                 ];
                 for (layer_kind, label, rel, slot) in extra_names {
                     if chip(ui, label, self.layer == layer_kind) {
@@ -985,6 +1004,15 @@ impl App {
             Layer::Hand => &self.tex_extra[2],
             Layer::RelativePosition => &self.tex_extra[3],
             Layer::BasinMask => &self.tex_extra[4],
+            Layer::FineNtpi => &self.tex_extra[5],
+            Layer::QHydro => &self.tex_extra[6],
+            Layer::QUnit => &self.tex_extra[7],
+            Layer::StreamReach => &self.tex_extra[8],
+            Layer::MountainUnit => &self.tex_extra[9],
+            Layer::BasinClosed => &self.tex_extra[10],
+            Layer::BasinOpen => &self.tex_extra[11],
+            Layer::BasinObjectId => &self.tex_extra[12],
+            Layer::QFused => &self.tex_extra[3],
         };
         if let Some(tex) = tex {
             if resp.hovered() {
