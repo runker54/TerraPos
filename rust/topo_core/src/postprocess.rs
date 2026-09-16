@@ -519,17 +519,24 @@ pub fn refine_native_positions(
             .map(|i| valid[i] && proposed[i] == code && proposed[i] != terrain[i])
             .collect();
         let (comp, ncomp) = crate::segment::label_connected(&mask, w, h);
-        for cid in 1..=ncomp {
-            let cells: Vec<usize> = (0..n).filter(|&i| comp[i] as usize == cid).collect();
+        if ncomp == 0 {
+            continue;
+        }
+        // 组件外掩膜对同 code 全部组件共享: EDT 一次
+        let outside: Vec<bool> = (0..n).map(|i| valid[i] && !mask[i]).collect();
+        let (_src, dist) = crate::distance::edt_with_index(&outside, w, h);
+        // 一次遍历按标签分桶(每组件全图扫描是 O(ncomp*n) 灾难)
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); ncomp + 1];
+        for (i, &c) in comp.iter().enumerate() {
+            if c > 0 {
+                buckets[c as usize].push(i);
+            }
+        }
+        for cells in buckets.iter().skip(1) {
             if cells.is_empty() {
                 continue;
             }
             let area_ok = cells.len() >= min_cells;
-            // EDT 宽度: 组件外掩膜的欧氏距离
-            let outside: Vec<bool> = (0..n)
-                .map(|i| valid[i] && comp[i] as usize != cid)
-                .collect();
-            let (_src, dist) = crate::distance::edt_with_index(&outside, w, h);
             let max_w = cells
                 .iter()
                 .map(|&i| dist[i] * 2.0)
@@ -543,7 +550,7 @@ pub fn refine_native_positions(
             // 同单元约束: 组件跨单元则拆(仅保留与首像元同单元部分)
             let u0 = unit_id[cells[0]];
             if area_ok && width_ok && prom_ok {
-                for &i in &cells {
+                for &i in cells {
                     if unit_id[i] == u0 {
                         keep[i] = code;
                     }
@@ -584,18 +591,19 @@ fn reclaim_residual_patches(
             && matches!(c, 3 | 5 | 6 | 8);
         let mask: Vec<bool> = (0..n).map(|i| valid[i] && terrain[i] == code).collect();
         let (comp, ncomp) = crate::segment::label_connected(&mask, w, h);
-        for cid in 1..=ncomp {
-            let mut cells = Vec::new();
-            for (i, &c) in comp.iter().enumerate() {
-                if c as usize == cid {
-                    cells.push(i);
-                }
+        // 一次分桶
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); ncomp + 1];
+        for (i, &c) in comp.iter().enumerate() {
+            if c > 0 {
+                buckets[c as usize].push(i);
             }
+        }
+        for cells in buckets.iter().skip(1) {
             let _ = opposite;
             if !cells.is_empty() && cells.len() < min_cells {
                 // 分隔残余与噪声级孤立小极值斑一并回收(真实细地貌
                 // 已由 refine 的最小几何门槛在上游保证)
-                for &i in &cells {
+                for &i in cells {
                     terrain[i] = middle_code(code);
                 }
                 reclaimed += cells.len();
@@ -716,6 +724,7 @@ pub fn native_monotonic_correction(
     let step = (upper_cells.len() / 4000).max(1);
     upper_cells.iter().step_by(step).for_each(|&s0| {
             // 轨迹: 严格下降段
+            // 严格下降链天然无环(高程单调递减), 无需访问标记
             let mut trace = vec![s0];
             let mut cur = s0;
             loop {
@@ -738,7 +747,7 @@ pub fn native_monotonic_correction(
                         continue;
                     }
                     let j = (ny as usize) * w + nx as usize;
-                    if valid[j] && !basin[j] && !trace.contains(&j) && elevation_m[j] < best_z {
+                    if valid[j] && !basin[j] && elevation_m[j] < best_z {
                         best_z = elevation_m[j];
                         next = Some(j);
                     }

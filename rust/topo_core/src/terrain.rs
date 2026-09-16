@@ -255,18 +255,23 @@ pub fn slope_horn_degrees(dem: &[f32], w: usize, h: usize, res: f64) -> Vec<f32>
     let at = |x: isize, y: isize| -> f32 {
         dem[y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize]
     };
+    use rayon::prelude::*;
     let mut slope = vec![0f32; w * h];
-    for y in 0..h as isize {
-        for x in 0..w as isize {
-            let (a, b, c) = (at(x - 1, y - 1), at(x, y - 1), at(x + 1, y - 1));
-            let (d, _, f) = (at(x - 1, y), at(x, y), at(x + 1, y));
-            let (g, hh, ii) = (at(x - 1, y + 1), at(x, y + 1), at(x + 1, y + 1));
-            let dzdx = ((c + 2.0 * f + ii) - (a + 2.0 * d + g)) / (8.0 * res_f);
-            let dzdy = ((g + 2.0 * hh + ii) - (a + 2.0 * b + c)) / (8.0 * res_f);
-            slope[y as usize * w + x as usize] =
-                (dzdx * dzdx + dzdy * dzdy).sqrt().atan() * (180.0 / std::f32::consts::PI);
-        }
-    }
+    slope
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each(|(yu, row)| {
+            let y = yu as isize;
+            for (xu, out) in row.iter_mut().enumerate() {
+                let x = xu as isize;
+                let (a, b, c) = (at(x - 1, y - 1), at(x, y - 1), at(x + 1, y - 1));
+                let (d, _e, f) = (at(x - 1, y), at(x, y), at(x + 1, y));
+                let (g, hh, ii) = (at(x - 1, y + 1), at(x, y + 1), at(x + 1, y + 1));
+                let dzdx = ((c + 2.0 * f + ii) - (a + 2.0 * d + g)) / (8.0 * res_f);
+                let dzdy = ((g + 2.0 * hh + ii) - (a + 2.0 * b + c)) / (8.0 * res_f);
+                *out = (dzdx * dzdx + dzdy * dzdy).sqrt().atan() * (180.0 / std::f32::consts::PI);
+            }
+        });
     slope
 }
 

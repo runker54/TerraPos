@@ -155,6 +155,55 @@ def build_all():
     zm, em = v_valley(res=10.0, size=129)
     scenes["ref_small"] = (zm, em, 10.0)  # 参考计算小样区
 
+    # 复合细地貌(Rust common::compound_mountain 同式)
+    def compound(width=361, height=361, res_m=10.0):
+        z = np.zeros((height, width), dtype=np.float64)
+        hill = np.zeros((height, width), dtype=bool)
+        mound = np.zeros((height, width), dtype=bool)
+        for yy in range(height):
+            ym = (yy + 0.5 - height / 2.0) * res_m
+            for xx in range(width):
+                xm = (xx + 0.5 - width / 2.0) * res_m
+                broad = 160.0 * max(0.0, 1.0 - abs(xm) / 900.0)
+                d_small = np.hypot(xm - 280.0, ym + 120.0)
+                d_noise = np.hypot(xm + 220.0, ym - 160.0)
+                small = 8.0 * max(0.0, 1.0 - d_small / 75.0)
+                noise = 1.5 * max(0.0, 1.0 - d_noise / 30.0)
+                z[yy, xx] = 800.0 + 0.01 * ym + broad + small + noise
+                hill[yy, xx] = d_small <= 75.0
+                mound[yy, xx] = d_noise <= 30.0
+        exp = np.zeros((height, width), dtype=np.uint8)
+        exp[hill] = 2
+        return z, exp, hill, mound
+
+    zc, ec, hill, mound = compound()
+    scenes["compound_mountain"] = (zc.astype(np.float32), ec, 10.0)
+    np.save(OUTPUT_DIR / "compound_mountain_masks.npy",
+            np.stack([hill, mound]))
+
+    # 开放宽谷(680m 谷底 + 两侧 0.15 坡 + 0.002 纵坡)
+    def open_valley(width=401, height=401, res_m=10.0):
+        z = np.zeros((height, width), dtype=np.float64)
+        floor = np.zeros((height, width), dtype=bool)
+        for yy in range(height):
+            ym = (yy + 0.5) * res_m
+            for xx in range(width):
+                xm = (xx + 0.5) * res_m
+                d = abs(xm - 2005.0)
+                if d < 340.0:
+                    slope = 0.002 * d
+                    floor[yy, xx] = True
+                else:
+                    slope = 0.002 * 340.0 + 0.15 * (d - 340.0)
+                z[yy, xx] = 800.0 + 0.002 * ym + slope
+        exp = np.zeros((height, width), dtype=np.uint8)
+        exp[floor] = 1
+        return z, exp, floor
+
+    zo, eo, floor = open_valley()
+    scenes["open_wide_valley"] = (zo.astype(np.float32), eo, 10.0)
+    np.save(OUTPUT_DIR / "open_wide_valley_masks.npy", floor)
+
     for name, (z, e, res) in scenes.items():
         _writer(OUTPUT_DIR / f"{name}.tif", z.astype(np.float32), res)
         _writer(OUTPUT_DIR / f"{name}_expected.tif", e, res, expected=True)

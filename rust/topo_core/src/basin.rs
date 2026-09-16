@@ -359,6 +359,16 @@ pub fn detect_basins(
         (layer.deviation_m.clone(), layer.relief_m.clone())
     };
 
+    // 多尺度低平保持的局部半径族(循环外一次; 逐像元内调用全图
+    // 滤波是 O(n^2*r) 灾难, 真 DEM 上不可完成)
+    let persist_layers: Vec<Vec<f32>> = [25.0f64, 50.0, 100.0, 200.0]
+        .iter()
+        .map(|&radius| {
+            let r_px = ((radius / res).round() as usize).max(1);
+            crate::filter::focal_relief(dem, w, h, 2 * r_px + 1)
+        })
+        .collect();
+
     // ---------- 双分支候选 ----------
     let mut closed_candidate = vec![false; n];
     let mut open_candidate = vec![false; n];
@@ -379,15 +389,12 @@ pub fn detect_basins(
         if slope_i > subclass {
             continue;
         }
-        // 多尺度低平保持: 局部半径族分离式 relief(金字塔层为抽稀
-        // 近似, 名义半径保真不足; 局部族与设计 7.1 微起伏层同源)
+        // 多尺度低平保持: 局部半径族查表(设计 7.1 微起伏层同源)
         {
             let th = (0.03 * h_star).clamp(3.0, 12.0).max(4.0) * tendency_factor;
             let mut persist = 0usize;
             let mut best_p = 0usize;
-            for radius in [25.0f64, 50.0, 100.0, 200.0] {
-                let r_px = ((radius / res).round() as usize).max(1);
-                let layer = crate::filter::focal_relief(dem, w, h, 2 * r_px + 1);
+            for layer in &persist_layers {
                 if layer[i].is_finite() && layer[i] <= th {
                     persist += 1;
                     best_p = best_p.max(persist);
@@ -452,9 +459,11 @@ pub fn detect_basins(
     let bridge_m = (0.03 * med_l_global as f64).clamp(25.0, 100.0);
     let mut object_id = vec![0u32; n];
     let mut next_obj = 0u32;
+    // 开放分支先分组(有河网锚的语义更具体); 闭合只收未被开放
+    // 声明的剩余低地, 双分支不再互相覆盖 object_id
     for (branch, cand) in [
-        (BasinBranch::Closed, &closed_candidate),
         (BasinBranch::OpenValley, &open_candidate),
+        (BasinBranch::Closed, &closed_candidate),
     ] {
         let (lab, ncomp) =
             connected_objects_constrained(cand, &units.ridge_mask, reach, valid, shape, bridge_m);
@@ -475,9 +484,29 @@ pub fn detect_basins(
     }
 
     // ---------- 对象特征与验收 ----------
+    // 最小面积下限对应的像元数(小对象快速拒绝, 跳过剖面采样——
+    // 真实 DEM 候选碎片数以十万计, 逐个小对象采样不可承受)
+    let fast_reject_cells = ((25_000.0f64 / cell_area) as usize).max(1);
     for (k, comp) in components.iter().enumerate() {
         let branch = branches[k];
         let area_m2 = comp.len() as f64 * cell_area;
+        if (comp.len() as f64) * cell_area < 25_000.0 {
+            objects.push(BasinObject {
+                id: (k + 1) as u32,
+                area_m2,
+                max_width_m: 0.0,
+                median_width_m: 0.0,
+                inner_relief_m: 0.0,
+                surround_rise_m: 0.0,
+                stream_connected: false,
+                closed_depression: false,
+                branch,
+                rejection_flags: REJECT_AREA,
+                accepted: false,
+            });
+            continue;
+        }
+        let _ = fast_reject_cells;
         let mut widths_px: Vec<f32> = Vec::with_capacity(comp.len());
         let mut max_width = 0f32;
         for &i in comp {
@@ -665,7 +694,7 @@ pub fn detect_basins(
                     }
                     cur = t2;
                     steps += 1;
-                    if steps > 4 * n {
+                    if steps > w + h {
                         break;
                     }
                 }
@@ -700,6 +729,22 @@ pub fn detect_basins(
             rejection_flags,
             accepted,
         });
+    }
+
+    // object_id 归一: 重叠域以被接受对象优先(开放分组先写, 闭合
+    // 声明后写覆盖; 拒绝对象不占有重叠域)
+    let accepted_remap: std::collections::HashMap<u32, u32> = objects
+        .iter()
+        .filter(|o| o.accepted)
+        .map(|o| (o.id, o.id))
+        .collect();
+    for (k, obj) in objects.iter().enumerate() {
+        if !obj.accepted {
+            continue;
+        }
+        for &i in &components[k] {
+            object_id[i] = *accepted_remap.get(&obj.id).unwrap_or(&obj.id);
+        }
     }
 
     // ---------- 核心与受约束重建 ----------
@@ -842,12 +887,53 @@ pub fn reconstruct_basin_native(
     if seeds.is_empty() {
         return Ok(native_mask);
     }
+    // 原生允许域 = 上采样的同对象候选域(粗层 object_id 最近邻映射),
+    // 防止 geodesic 泛洪穿越坡下带把远处低平区连成本对象
+    let obj_native: Vec<u32> = (0..n)
+        .map(|i| {
+            let sx = (((i % nw) as f64 * native_shape.resolution_m
+                / coarse_shape.resolution_m) as usize)
+                .min(cw - 1);
+            let sy = (((i / nw) as f64 * native_shape.resolution_m
+                / coarse_shape.resolution_m) as usize)
+                .min(coarse_shape.height - 1);
+            coarse.object_id[sy * cw + sx]
+        })
+        .collect();
+    // 允许域 = 所有"被接受对象"的上采样候选域(多对象各自重建,
+    // 互不连通的低地不会被串接)
+    // 重建域为分支级: 接受对象所属分支的完整候选上采样域
+    // (对象级域在双分支重叠时互相挤占, 会丢盆心; 分支级配合
+    // q<0.45 + 无脊的 geodesic 约束已足够)
+    let accepted_closed = coarse
+        .objects
+        .iter()
+        .any(|o| o.accepted && o.branch == BasinBranch::Closed);
+    let accepted_open = coarse
+        .objects
+        .iter()
+        .any(|o| o.accepted && o.branch == BasinBranch::OpenValley);
+    let branch_cand_native: Vec<bool> = (0..n)
+        .map(|i| {
+            let sx = (((i % nw) as f64 * native_shape.resolution_m
+                / coarse_shape.resolution_m) as usize)
+                .min(cw - 1);
+            let sy = (((i / nw) as f64 * native_shape.resolution_m
+                / coarse_shape.resolution_m) as usize)
+                .min(coarse_shape.height - 1);
+            let ci = sy * cw + sx;
+            (accepted_closed && coarse.closed_candidate[ci])
+                || (accepted_open && coarse.open_valley_candidate[ci])
+        })
+        .collect();
+    let _ = obj_native;
     let eligible = |i: usize| -> bool {
         valid[i]
             && !ridge_native[i]
             && q_fused[i].is_finite()
             && q_fused[i] < 0.45
             && !(fine.normalized_tpi[i].is_finite() && fine.normalized_tpi[i] >= 0.50)
+            && branch_cand_native[i]
     };
     let mut stack = Vec::new();
     for &s in &seeds {

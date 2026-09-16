@@ -431,6 +431,10 @@ pub fn run_arrays(
         &coarse_conf_native,
         &coarse_form_native,
     )?;
+    // 上采样中间场即刻释放(峰值内存控制, 规格 6 GiB)
+    drop(scale_native);
+    drop(coarse_conf_native);
+    drop(coarse_form_native);
     let fused = classify_fused_positions(FusedPositionInput {
         q_hydro: &q_hydro_native,
         q_unit: &q_unit_native,
@@ -442,7 +446,7 @@ pub fn run_arrays(
 
     // ---- 8 盆地: 粗层检测 + 原生重建 ----
     say(70.0, "盆地", "双分支候选 + 对象检验 + 原生重建...")?;
-    let slope_p90_coarse = coarse_slope_p90(&coarse, &coarse_valid, &prepared, hydro.shape, resolved.coarse_res_m);
+        let slope_p90_coarse = coarse_slope_p90(&coarse, &coarse_valid, &prepared, hydro.shape, resolved.coarse_res_m);
     // 原生 q_fused 均值聚合到粗层(粗层盆地判据用)
     let q_fused_coarse: Vec<f32> = {
         let mut out = vec![f32::NAN; cn];
@@ -463,10 +467,11 @@ pub fn run_arrays(
                 let (x0, x1) = edge(cx, native_shape.width);
                 let (mut sum, mut c) = (0f64, 0u32);
                 for y in y0..y1 {
-                    for x in x0..x1 {
-                        let i = y * native_shape.width + x;
-                        if prepared.valid[i] && fused.q_fused[i].is_finite() {
-                            sum += fused.q_fused[i] as f64;
+                    let vrow = &fused.q_fused[y * native_shape.width..(y + 1) * native_shape.width];
+                    let okrow = &prepared.valid[y * native_shape.width..(y + 1) * native_shape.width];
+                    for (x, v) in vrow[x0..x1].iter().enumerate() {
+                        if okrow[x0 + x] && v.is_finite() {
+                            sum += *v as f64;
                             c += 1;
                         }
                     }
@@ -587,39 +592,55 @@ pub fn run_arrays(
         native_shape,
     )?;
     // 单元内 5x5 众数三轮(设计 6.4: 后处理限同一细分坡面单元;
-    // 消除 q/NTPI 边界抖动造成的原生中/下椒盐)
-    for _pass in 0..3 {
-        let src = terrain_native.clone();
-        for y in 1..native_shape.height - 1 {
-            for x in 1..native_shape.width - 1 {
-                let i = y * native_shape.width + x;
-                if !prepared.valid[i] || basin_native[i] || ridge_native[i] {
-                    continue;
-                }
-                let mut cnt = [0u16; 256];
-                let u0 = unit_native[i];
-                for dy in -2i64..=2 {
-                    for dx in -2i64..=2 {
-                        let ny = y as i64 + dy;
-                        let nx = x as i64 + dx;
-                        if ny < 0 || nx < 0 || ny >= native_shape.height as i64 || nx >= native_shape.width as i64 {
+    // 消除 q/NTPI 边界抖动造成的原生中/下椒盐)。行并行 + 单缓冲
+    {
+        use rayon::prelude::*;
+        let nw2 = native_shape.width;
+        let nh2 = native_shape.height;
+        let mut buf = vec![0u8; nn];
+        for _pass in 0..2 {
+            buf.copy_from_slice(&terrain_native);
+            let src = &buf;
+            terrain_native
+                .par_chunks_mut(nw2)
+                .enumerate()
+                .skip(2)
+                .take(nh2 - 4)
+                .for_each(|(y, row)| {
+                    for (x, cell) in row.iter_mut().enumerate().skip(1).take(nw2 - 2) {
+                        let i = y * nw2 + x;
+                        if !prepared.valid[i] || basin_native[i] {
                             continue;
                         }
-                        let j = ny as usize * native_shape.width + nx as usize;
-                        if prepared.valid[j] && !basin_native[j] && unit_native[j] == u0 {
-                            cnt[src[j] as usize] += 1;
+                        let on_barrier = ridge_native[i];
+                        let mut cnt = [0u16; 256];
+                        let u0 = unit_native[i];
+                        for dy in -1i64..=1 {
+                            for dx in -1i64..=1 {
+                                let ny = y as i64 + dy;
+                                let nx = x as i64 + dx;
+                                if ny < 0 || nx < 0 || ny >= nh2 as i64 || nx >= nw2 as i64 {
+                                    continue;
+                                }
+                                let j = ny as usize * nw2 + nx as usize;
+                                if prepared.valid[j]
+                                    && !basin_native[j]
+                                    && (on_barrier || unit_native[j] == u0)
+                                {
+                                    cnt[src[j] as usize] += 1;
+                                }
+                            }
+                        }
+                        if let Some(best) = (3u8..=8)
+                            .filter(|&c| matches!(c, 3..=8))
+                            .max_by_key(|&c| (cnt[c as usize], c))
+                        {
+                            if cnt[best as usize] >= 5 {
+                                *cell = best;
+                            }
                         }
                     }
-                }
-                if let Some(best) = (3u8..=8)
-                    .filter(|&c| matches!(c, 3..=8))
-                    .max_by_key(|&c| (cnt[c as usize], c))
-                {
-                    if cnt[best as usize] >= 13 {
-                        terrain_native[i] = best;
-                    }
-                }
-            }
+                });
         }
     }
     let mono_fixed = crate::postprocess::native_monotonic_correction(
@@ -695,6 +716,11 @@ pub fn run_arrays(
             }
         })
         .collect();
+    // 大场释放(报告/统计已提取)
+    drop(q_hydro_native);
+    drop(q_unit_native);
+    let fine_ntpi_diag = fine.normalized_tpi.clone();
+    let fine_qf_diag = fused.q_fused.clone();
     let diagnostics = DiagnosticLayers {
         coarse: CoarseDiagnosticLayers {
             hydro_conditioning_depth: hydro.conditioning_depth.clone(),
@@ -717,8 +743,8 @@ pub fn run_arrays(
             basin_object_id: basin.object_id.clone(),
         },
         native: NativeDiagnosticLayers {
-            normalized_tpi_fine: fine.normalized_tpi.clone(),
-            q_fused: fused.q_fused.clone(),
+            normalized_tpi_fine: fine_ntpi_diag,
+            q_fused: fine_qf_diag,
             slope_position_native_raw: raw_native,
             basin_mask: basin_native.iter().map(|&b| b as u8).collect(),
         },
@@ -816,8 +842,8 @@ fn coarse_slope_p90(
 ) -> Vec<f32> {
     let native = prepared.shape;
     let (w, h, res) = (native.width, native.height, native.resolution_m);
-    let slope = crate::terrain::slope_horn_degrees(&prepared.raw, w, h, res);
-    let cw = cshape.width;
+        let slope = crate::terrain::slope_horn_degrees(&prepared.raw, w, h, res);
+        let cw = cshape.width;
     let ch = cshape.height;
     let mut out = vec![0f32; cw * ch];
     let edge = |i: usize, total: usize| -> (usize, usize) {
@@ -828,27 +854,31 @@ fn coarse_slope_p90(
             .min(total.max(s));
         (s, e.min(total))
     };
-    for cy in 0..ch {
+    use rayon::prelude::*;
+    out.par_chunks_mut(cw).enumerate().for_each(|(cy, row)| {
         let (y0, y1) = edge(cy, h);
-        for cx in 0..cw {
+        for (cx, o) in row.iter_mut().enumerate() {
             let (x0, x1) = edge(cx, w);
-            let mut vals: Vec<f32> = Vec::new();
+            // 栈上收集(避免每粗像元堆分配; 25m 块至多 ~25 值)
+            let mut buf = [0f32; 64];
+            let mut m = 0usize;
             for y in y0..y1 {
                 for x in x0..x1 {
                     let i = y * w + x;
-                    if prepared.valid[i] && slope[i].is_finite() {
-                        vals.push(slope[i]);
+                    if prepared.valid[i] && slope[i].is_finite() && m < 64 {
+                        buf[m] = slope[i];
+                        m += 1;
                     }
                 }
             }
-            if vals.is_empty() {
-                out[cy * cw + cx] = f32::INFINITY;
+            if m == 0 {
+                *o = f32::INFINITY;
             } else {
-                vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                out[cy * cw + cx] = vals[(vals.len() as f32 * 0.90) as usize % vals.len()];
+                buf[..m].sort_by(|a, b| a.partial_cmp(b).unwrap());
+                *o = buf[(m as f32 * 0.90) as usize % m];
             }
         }
-    }
+    });
     out
 }
 

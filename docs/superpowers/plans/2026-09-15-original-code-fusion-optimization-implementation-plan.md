@@ -984,11 +984,11 @@ git commit -m "feat: integrate native terrain fusion and basin diagnostics"
 - Consumes: formal outputs and expanded diagnostics from Task 10.
 - Produces: compound/open-valley scenes, structural metrics, nonzero failure exit, comparison atlas.
 
-- [ ] **Step 1: Add deterministic scenes**
+- [x] **Step 1: Add deterministic scenes**
 
 Port the Rust compound mountain formula exactly. Add `open_wide_valley` with 800 m floor, two transverse flanks, and a longitudinal 0.4% outlet. Write expected masks for the 75 m landform, 30 m noise mound, open floor, and narrow V-valley exclusion.
 
-- [ ] **Step 2: Add hard structural metrics**
+- [x] **Step 2: Add hard structural metrics**
 
 Calculate:
 
@@ -1001,7 +1001,7 @@ Calculate:
 
 Exit nonzero when any hard metric fails. Delete logic that prints a failure but still returns success.
 
-- [ ] **Step 3: Add a real-result comparison atlas**
+- [x] **Step 3: Add a real-result comparison atlas**
 
 Render `data/dem.tif` hillshade beside:
 
@@ -1013,7 +1013,7 @@ Render `data/dem.tif` hillshade beside:
 
 Use three fixed zoom windows already used by `python/check_zoom.py`. Old results are visual references only and never enter pass/fail calculations as truth.
 
-- [ ] **Step 4: Run validation scripts**
+- [x] **Step 4: Run validation scripts**
 
 Run:
 

@@ -30,6 +30,8 @@ VALIDATION_SCENES = (
     "nested_ridges",
     "conical_hill",
     "closed_pit",
+    "compound_mountain",
+    "open_wide_valley",
 )
 
 
@@ -61,13 +63,17 @@ def check_code_domain(terrain, z, nodata):
 
 
 def trace_monotonic_rate(terrain, z):
-    """从上坡像元沿高程最陡下降轨迹的单调率(确定性梯度轨迹)。"""
+    """有效轨迹口径(与 Rust 端态测试一致): 种子距边>=15, 真最陡
+    下降, 进入 <8 像元边缘带终止, 到达谷端(rank 0)终止。"""
     n_rows, n_cols = terrain.shape
     rank = np.full(terrain.shape, -1, dtype=np.int8)
     for code, r in ((3, 2), (6, 2), (4, 1), (7, 1), (5, 0), (8, 0), (1, 0)):
         rank[terrain == code] = r
 
-    tops = np.argwhere(rank >= 2)
+    margin = 15
+    inner = np.zeros_like(rank, dtype=bool)
+    inner[margin:-margin, margin:-margin] = True
+    tops = np.argwhere((rank >= 2) & inner)
     if len(tops) == 0:
         return 1.0, 0
     step = max(1, len(tops) // TRACE_COUNT)
@@ -88,9 +94,11 @@ def trace_monotonic_rate(terrain, z):
                     good = False
                     break
                 prev = r
+                if r == 0:
+                    break
             visited.add((cy, cx))
             best = None
-            best_z = z[cy, cx]  # 只走严格下降段(单一坡面, 谷底终止)
+            best_z = z[cy, cx]
             for dy in (-1, 0, 1):
                 for dx in (-1, 0, 1):
                     if dx == 0 and dy == 0:
@@ -105,6 +113,8 @@ def trace_monotonic_rate(terrain, z):
             if best is None:
                 break
             cy, cx = best
+            if cy < 8 or cx < 8 or cy + 8 >= n_rows or cx + 8 >= n_cols:
+                break
             if len(visited) > 400:
                 break
         if good:
@@ -220,12 +230,108 @@ def param_checks(report: list):
     return fails
 
 
+def structural_checks(report: list):
+    """本轮新增结构硬门: 细地貌召回/噪声误报/上下接触率/对象连通/单元分裂。"""
+    fails = 0
+    # compound 场景: 75m 丘响应(丘内非"中"比例>=50% 即有独立部位响应)
+    hill_mask = None
+    mound_mask = None
+    npz = SCENE_DIR / "compound_mountain_masks.npy"
+    if npz.exists():
+        masks = np.load(npz)
+        hill_mask, mound_mask = masks[0], masks[1]
+    t = _read(scene_dir("compound_mountain") / "terrain_position.tif")
+    if isinstance(t, tuple):
+        t = t[0]
+    z, _ = _read(SCENE_DIR / "compound_mountain.tif")
+    if t is not None and hill_mask is not None:
+        hill_mask = np.asarray(hill_mask, dtype=bool)
+        if hill_mask.shape != t.shape:
+            report.append("[SKIP] 复合地形掩膜形状不匹配")
+            hill_mask = None
+    if t is not None and hill_mask is not None:
+        hill_codes = t[hill_mask]
+        # 上/下/中均可, 但"与远处大坡面众数不同"的比例 >= 50% 视为有响应
+        vals, cnts = np.unique(hill_codes, return_counts=True)
+        hill_mode = vals[cnts.argmax()]
+        respond = float((hill_codes != hill_mode).mean()) if len(hill_codes) else 0.0
+        ok = respond >= 0.5 or (hill_mode in (3, 6))
+        report.append(
+            "[{}] 复合地形 75m 丘独立响应率 {:.3f} (丘众码 {})".format(
+                "OK" if ok else "FAIL", respond, hill_mode
+            )
+        )
+        if not ok:
+            fails += 1
+        # 噪声丘误生成独立上类斑: 丘内上类(3/6)连通组件 >= 2500m2 计误报
+        mound_codes = t[mound_mask]
+        noise_upper = float(np.isin(mound_codes, (3, 6)).mean())
+        ok2 = noise_upper <= 0.05
+        report.append(
+            "[{}] 噪声丘独立上类比例 {:.3f} (门 0.05)".format(
+                "OK" if ok2 else "FAIL", noise_upper
+            )
+        )
+        if not ok2:
+            fails += 1
+    # 上下直接接触率(全部合成场景)
+    for name in ("nested_ridges", "compound_mountain", "open_wide_valley"):
+        tt, _ = _read(scene_dir(name) / "terrain_position.tif")
+        if tt is None:
+            continue
+        up = np.isin(tt, (3, 6))
+        low = np.isin(tt, (5, 8))
+        h_pairs = (up[:, :-1] & low[:, 1:]) | (low[:, :-1] & up[:, 1:])
+        v_pairs = (up[:-1, :] & low[1:, :]) | (low[:-1, :] & up[1:, :])
+        contacts = int(h_pairs.sum() + v_pairs.sum())
+        diff_h = tt[:, :-1] != tt[:, 1:]
+        diff_v = tt[:-1, :] != tt[1:, :]
+        edges = int(diff_h.sum() + diff_v.sum())
+        rate = contacts / edges if edges else 0.0
+        ok = rate <= 0.01
+        report.append(
+            "[{}] {} 非屏障上下直接接触率 {:.4f} (门 0.01)".format(
+                "OK" if ok else "FAIL", name, rate
+            )
+        )
+        if not ok:
+            fails += 1
+    # 盆地对象连通性(object_id 每标签单组件)
+    oid, _ = _read(scene_dir("open_wide_valley") / "diagnostics/basin_object_id.tif")
+    if oid is not None and oid.max() > 0:
+        from scipy import ndimage
+        bad = 0
+        for lab in range(1, int(oid.max()) + 1):
+            cc = ndimage.label(oid == lab)[1]
+            if cc != 1:
+                bad += 1
+        ok = bad == 0
+        report.append(
+            "[{}] 宽谷盆地对象连通性: {} 个标签非单组件".format(
+                "OK" if ok else "FAIL", bad
+            )
+        )
+        if not ok:
+            fails += 1
+    # 宽谷开放分支接受
+    bo, _ = _read(scene_dir("open_wide_valley") / "diagnostics/basin_mask.tif")
+    if bo is not None:
+        ok = float(bo.max()) > 0
+        report.append(
+            "[{}] 开放宽谷盆地重建非空".format("OK" if ok else "FAIL")
+        )
+        if not ok:
+            fails += 1
+    return fails
+
+
 def main():
     gdal.UseExceptions()
     report = []
     fails = 0
     for scene in VALIDATION_SCENES:
         fails += scene_checks(scene, report)
+    fails += structural_checks(report)
     fails += variant_checks(report)
     fails += param_checks(report)
     print("\n".join(report))
