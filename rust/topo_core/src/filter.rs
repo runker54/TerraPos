@@ -153,6 +153,7 @@ pub fn focal_relief(src: &[f32], w: usize, h: usize, win: usize) -> Vec<f32> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -163,7 +164,7 @@ mod tests {
         let src: Vec<f32> = (0..w * h).map(|i| i as f32).collect();
         let out = focal_mean(&src, w, h, 3);
         // 中心 (1,1): 3x3 = {0,1,2,4,5,6,8,9,10} 均值 = 5.0
-        assert!((out[1 * w + 1] - 5.0).abs() < 1e-4);
+        assert!((out[w + 1] - 5.0).abs() < 1e-4);
         // 角 (0,0): nearest 外推 3x3 = {0,0,1,0,0,1,4,4,5} 均值 = 15/9
         assert!((out[0] - 15.0 / 9.0).abs() < 1e-4);
     }

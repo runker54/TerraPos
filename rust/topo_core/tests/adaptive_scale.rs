@@ -25,7 +25,7 @@ fn gaussian_hill(size: usize, res: f64, sigma_m: f64, amp: f64, base: f64) -> (V
 }
 
 /// 中心地貌(r < 2sigma)上特征尺度的中位数
-fn median_scale_central(z: &[f32], shape: RasterShape, scale_m: &[f32], sigma_m: f64) -> f64 {
+fn median_scale_central(_z: &[f32], shape: RasterShape, scale_m: &[f32], sigma_m: f64) -> f64 {
     let cx = shape.width as f64 * shape.resolution_m * 0.5;
     let cy = shape.height as f64 * shape.resolution_m * 0.5;
     let mut vals: Vec<f32> = (0..shape.height)

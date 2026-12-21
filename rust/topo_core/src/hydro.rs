@@ -552,8 +552,8 @@ fn subtree_size(flow_to: &[u32], n: usize) -> Vec<u32> {
     let mut size = vec![1u32; n];
     // 迭代后序(避免深递归): 用栈
     let mut stack: Vec<(usize, bool)> = Vec::new();
-    for root in 0..n {
-        if flow_to[root] == root as u32 {
+    for (root, &ft) in flow_to.iter().enumerate() {
+        if ft == root as u32 {
             stack.push((root, false));
             while let Some((node, processed)) = stack.pop() {
                 if processed {
@@ -607,7 +607,7 @@ mod tests {
             }
         }
         let r = fill_and_route(&dem, w, h, 3.0);
-        assert_eq!(r.filled[1 * w + 1], 2.0);
+        assert_eq!(r.filled[w + 1], 2.0);
         assert_eq!(r.filled[2 * w + 2], 2.0);
         assert!(r.is_deep_sink.iter().any(|b| *b));
     }

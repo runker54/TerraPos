@@ -219,7 +219,7 @@ fn accepted_basin_reconstructs_full_boundary() {
     let r = detect(&scene, 66_666.67);
     let mask_n = r.mask.iter().filter(|&&b| b).count();
     let core_n = r.core.iter().filter(|&&b| b).count();
-    let cand_n = r.candidate.iter().filter(|&&b| b).count();
+    let _cand_n = r.candidate.iter().filter(|&&b| b).count();
     assert!(mask_n > 0, "应存在重建盆地");
     // Task 9 阈值: Wmin=clip(0.08L,100,350) 变小 -> 核心占比升高;
     // 核心仍须严格小于重建边界(禁止只输出核心)
@@ -278,7 +278,7 @@ fn object_ids_are_connected() {
     if ids.iter().any(|&v| v > 0) {
         // 借用场景粗层网格(25m): 401*10/25
         let cw = (401usize * 10 / 25) + 1;
-        let ch = cw;
+        let _ch = cw;
         let w = cw.min(ids.len().max(1));
         let h = ids.len() / w.max(1);
         let mut seen = vec![false; ids.len()];
@@ -362,7 +362,7 @@ fn adaptive_micro_relief_selects_local_radius() {
     );
     // 低地A的微起伏值不随低地B宽度变化: 把 B 加宽, A 不变
     let mut width2 = width_field.clone();
-    for v in width2.iter_mut().skip(0) {
+    for v in &mut width2 {
         if *v == 1500.0 {
             *v = 2000.0;
         }

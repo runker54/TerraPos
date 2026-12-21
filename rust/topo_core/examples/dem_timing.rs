@@ -1,4 +1,4 @@
-//! 真 DEM 阶段计时器(诊断性能热点)
+//! 真 DEM 阶段计时器（Proto-B v2）
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -10,9 +10,22 @@ fn main() {
     };
     let cancelled = AtomicBool::new(false);
     let t0 = Instant::now();
-    let r = topo_core::pipeline::run(&params, &|p| {
-        println!("[{:>8.1}s] {:>5.1}% {}", t0.elapsed().as_secs_f32(), p.pct, p.msg);
-        true
-    }, &cancelled);
-    println!("结果: {:?}", r.map(|_| ()));
+    let r = topo_core::pipeline::run(
+        &params,
+        &|p| {
+            println!("[{:>7.2}s] {:>5.1}% {}", t0.elapsed().as_secs_f32(), p.pct, p.msg);
+            true
+        },
+        &cancelled,
+    );
+    match r {
+        Ok(out) => {
+            println!("完成，总耗时 {:.3}s", t0.elapsed().as_secs_f64());
+            println!("{}", out.report);
+        }
+        Err(e) => {
+            eprintln!("失败: {e}");
+            std::process::exit(1);
+        }
+    }
 }

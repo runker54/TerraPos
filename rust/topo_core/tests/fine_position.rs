@@ -170,7 +170,7 @@ fn native_refinement_changes_hill_not_noise() {
         let inside_noise = cells.iter().all(|&i| t.noise_mound[i]);
         let inside_hill = cells.iter().all(|&i| t.expected_small_landform[i]);
         assert!(
-            !(inside_noise && !inside_hill),
+            !inside_noise || inside_hill,
             "噪声丘形成独立新斑块(组件 {cid}, {} 像元)",
             cells.len()
         );
@@ -196,7 +196,7 @@ fn native_refinement_respects_barriers() {
     let mut dem = vec![0f32; w * h];
     for y in 0..h {
         for x in 0..w {
-            dem[y * w + x] = (900.0 + 0.05 * x as f32) as f32;
+            dem[y * w + x] = 900.0 + 0.05 * x as f32;
         }
     }
     // 中间竖直屏障 + 屏障右侧一个强 NTPI 丘(8m, 75m)

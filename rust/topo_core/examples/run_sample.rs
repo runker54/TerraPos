@@ -1,13 +1,16 @@
-//! 端到端冒烟门: 对样例 DEM 跑完整管线, 校验分类契约(不使用目标面积比例)
+//! 端到端冒烟门: 对样例 DEM 跑完整 Proto-B v2 管线, 校验 8 类契约。
 //! 运行: cargo run -p topo_core --example run_sample --release
 
 use std::sync::atomic::AtomicBool;
 use topo_core::pipeline::{run, Params};
+use topo_core::proto_b_v2::CLASS_NAMES;
 
 fn main() {
+    let out_dir = std::env::var("TOPOSUITE_SAMPLE_OUT")
+        .unwrap_or_else(|_| "target/verify_out".into());
     let params = Params {
         dem_path: "sample/sample_dem.tif".into(),
-        out_dir: "target/verify_out".into(),
+        out_dir,
         ..Default::default()
     };
     let cancelled = AtomicBool::new(false);
@@ -15,13 +18,13 @@ fn main() {
     let out = run(
         &params,
         &|p| {
-            println!("[{:>5.1}%] {:<6} {}", p.pct, p.stage, p.msg);
+            println!("[{:>5.1}%] {:<10} {}", p.pct, p.stage, p.msg);
             true
         },
         &cancelled,
     )
     .expect("pipeline failed");
-    println!("\n耗时: {:.1}s", t0.elapsed().as_secs_f32());
+    println!("\n耗时: {:.3}s", t0.elapsed().as_secs_f64());
     println!("{}", out.report);
 
     let mut cnt = [0u64; 256];
@@ -29,14 +32,18 @@ fn main() {
         cnt[c as usize] += 1;
     }
     let total = out.terrain.len();
-    let valid = total - cnt[0] as usize; // NoData(0) 不进入分母
+    let valid = total - cnt[0] as usize;
 
-    // 分类契约断言(冒烟门): 保留码缺席 / 上中下齐备 / 无单类主导
-    assert_eq!(cnt[2], 0, "代码 2 为保留码, 任何成果不得产生");
-    assert!(cnt[3] + cnt[6] > 0, "缺少上部坡位(3/6)");
+    // Proto-B v2 8 类契约断言
+    assert!(
+        out.terrain.iter().all(|&c| c <= 8),
+        "输出码超出 0..=8 范围"
+    );
+    assert_eq!(valid, out.raster_report.total_valid_px, "有效像元数不一致");
+    assert!(cnt[3] + cnt[6] > 0, "缺少下部坡位(3/6)");
     assert!(cnt[4] + cnt[7] > 0, "缺少中部坡位(4/7)");
-    assert!(cnt[5] + cnt[8] > 0, "缺少下部坡位(5/8)");
-    for code in [3u8, 4, 5, 6, 7, 8] {
+    assert!(cnt[5] + cnt[8] > 0, "缺少上部坡位(5/8)");
+    for code in 3u8..=8 {
         let pct = 100.0 * cnt[code as usize] as f64 / valid as f64;
         assert!(
             pct <= 90.0,
@@ -45,17 +52,9 @@ fn main() {
     }
 
     println!("\n类别分布 (共 {total} 像元, 有效 {valid}):");
-    for (code, name) in [
-        (1u8, "山间/宽谷盆地"),
-        (3, "丘陵上部"),
-        (4, "丘陵中部"),
-        (5, "丘陵下部"),
-        (6, "山地坡上"),
-        (7, "山地坡中"),
-        (8, "山地坡下"),
-    ] {
+    for (code, name) in CLASS_NAMES {
         println!(
-            "  {} {:<10} {:>10}  {:>5.1}%",
+            "  {} {:<6} {:>10}  {:>5.2}%",
             code,
             name,
             cnt[code as usize],

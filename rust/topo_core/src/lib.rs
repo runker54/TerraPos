@@ -10,6 +10,7 @@
 //! - [`segment`]：峰顶提取 + 分水岭分割 + 连通域
 //! - [`geomorphon`]：geomorphon 地貌形态模式
 //! - [`fine_position`]：原生细尺度标准化 TPI 与细形态证据
+//! - [`proto_b_v2`]：西南区 8 类地形部位核心引擎（Proto-B v2）
 //! - [`pipeline`]：参数模型 + 全流程编排
 
 pub mod basin;
@@ -23,6 +24,7 @@ pub mod hydro;
 pub mod input;
 pub mod pipeline;
 pub mod postprocess;
+pub mod proto_b_v2;
 pub mod ridge;
 pub mod scale;
 pub mod slope_position;

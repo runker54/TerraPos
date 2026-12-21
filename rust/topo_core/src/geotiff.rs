@@ -16,6 +16,7 @@ pub struct GeoMeta {
     pub pixel_scale: [f64; 3],
     pub tiepoint: [f64; 6],
     pub geo_keys: Vec<u16>,
+    pub geo_double: Vec<f64>,
     pub geo_ascii: Option<String>,
     /// GDAL NoData 哨兵值 (tag 42113)
     pub nodata: Option<f32>,
@@ -35,6 +36,7 @@ impl GeoMeta {
             pixel_scale: [res, res, 0.0],
             tiepoint: [0.0, 0.0, 0.0, x0, y0, 0.0],
             geo_keys: Vec::new(),
+            geo_double: Vec::new(),
             geo_ascii: None,
             nodata: None,
         }
@@ -177,6 +179,9 @@ pub fn read_f32<P: AsRef<Path>>(path: P) -> Result<(Vec<f32>, GeoMeta)> {
     if let Some(e) = tags.get(&34735) {
         meta.geo_keys = entry_u16s(e);
     }
+    if let Some(e) = tags.get(&34736) {
+        meta.geo_double = entry_doubles(e);
+    }
     if let Some(e) = tags.get(&34737) {
         meta.geo_ascii =
             Some(String::from_utf8_lossy(&e.data).trim_end_matches('\0').to_string());
@@ -216,6 +221,9 @@ fn write_geo_tags<W: std::io::Write + std::io::Seek, K: TiffKind>(
     dir.write_tag(Tag::Unknown(33922), &meta.tiepoint[..])?;
     if !meta.geo_keys.is_empty() {
         dir.write_tag(Tag::Unknown(34735), &meta.geo_keys[..])?;
+    }
+    if !meta.geo_double.is_empty() {
+        dir.write_tag(Tag::Unknown(34736), &meta.geo_double[..])?;
     }
     if let Some(a) = &meta.geo_ascii {
         dir.write_tag(Tag::Unknown(34737), a.as_str())?;
@@ -298,6 +306,7 @@ pub fn read_u8_preview<P: AsRef<Path>>(path: P, max_w: usize) -> Result<(Vec<u8>
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 

@@ -1,7 +1,8 @@
-//! TerraPos 地形部位划分工具 — 现代深色 GIS 工作站 UI
+//! TerraPos v0.2.0 地形部位划分工具 — Proto-B v2 西南区 8 部位桌面工作站 + 无头 CLI
 //!
-//! 设计语言: 分层深色背景 / 青蓝主色 / 卡片化参数(彩色竖条+徽章) /
-//! 状态胶囊 / 浮动图例 / 渐变进度条 / 统计卡带 / 空状态引导
+//! 双模式启动:
+//! - 默认双击启动 `eframe/egui` 桌面 GUI
+//! - 传入 `--cli --dem <in.tif> --out <out_dir>` 以无头模式执行管线并退出
 
 #![windows_subsystem = "windows"]
 use eframe::egui;
@@ -36,14 +37,16 @@ mod theme {
         Color32::from_rgb(100, 116, 139),
     ];
 
-    pub const CLASS_COLORS: [(u8, &str, Color32); 7] = [
-        (1, "山间/宽谷盆地", Color32::from_rgb(51, 178, 229)),
-        (3, "丘陵上部", Color32::from_rgb(250, 217, 89)),
-        (4, "丘陵中部", Color32::from_rgb(217, 237, 166)),
-        (5, "丘陵下部", Color32::from_rgb(153, 199, 102)),
-        (6, "山地坡上", Color32::from_rgb(250, 165, 60)),
-        (7, "山地坡中", Color32::from_rgb(222, 100, 50)),
-        (8, "山地坡下", Color32::from_rgb(107, 68, 35)),
+    /// 精确对齐 `Proto-B v2` 官方 8 类名称与 RGBA 调色板
+    pub const CLASS_COLORS: [(u8, &str, Color32); 8] = [
+        (1, "山间盆地", Color32::from_rgb(27, 158, 119)),
+        (2, "宽谷盆地", Color32::from_rgb(56, 168, 224)),
+        (3, "丘陵下部", Color32::from_rgb(166, 217, 106)),
+        (4, "丘陵中部", Color32::from_rgb(102, 189, 99)),
+        (5, "丘陵上部", Color32::from_rgb(26, 152, 80)),
+        (6, "山地坡下", Color32::from_rgb(254, 224, 139)),
+        (7, "山地坡中", Color32::from_rgb(244, 140, 66)),
+        (8, "山地坡上", Color32::from_rgb(215, 48, 39)),
     ];
 }
 
@@ -53,126 +56,64 @@ mod theme {
 struct Params {
     dem_path: String,
     out_dir: String,
-    /// 分析精细度: 0 快速 1 标准 2 精细
-    precision_idx: usize,
-    /// 盆地保留倾向: 0 严格 1 标准 2 宽松
-    basin_tendency_idx: usize,
-    /// 最小盆地面积(亩)
-    basin_min_area_mu: f64,
-    /// 后处理强度: 0 弱(0.6) 1 标准(1.0) 2 强(1.5)
-    strength_idx: usize,
+    hill_elev_max_m: f64,
+    hill_relief_max_m: f64,
+    basin_min_ha: f64,
+    basin_min_width_m: f64,
+    basin_slope_guard_deg: f64,
     write_diagnostics: bool,
-    advanced: AdvancedUi,
-}
-
-#[derive(Clone)]
-struct AdvancedUi {
-    coarse_res_m: f64,
-    hydro_z_limit_m: f32,
-    scale_growth_threshold: f32,
-    low_relief_m: f32,
-    hill_elevation_max_m: f32,
-    stream_area_1: f64,
-    stream_area_2: f64,
-    stream_area_3: f64,
-    stream_area_4: f64,
-}
-
-impl AdvancedUi {
-    fn defaults() -> Self {
-        let d = topo_core::pipeline::AdvancedParams::default();
-        AdvancedUi {
-            coarse_res_m: d.coarse_res_m,
-            hydro_z_limit_m: d.hydro_z_limit_m,
-            scale_growth_threshold: d.scale_growth_threshold,
-            low_relief_m: d.low_relief_m,
-            hill_elevation_max_m: d.hill_elevation_max_m,
-            stream_area_1: d.stream_areas_km2[0],
-            stream_area_2: d.stream_areas_km2[1],
-            stream_area_3: d.stream_areas_km2[2],
-            stream_area_4: d.stream_areas_km2[3],
-        }
-    }
-    fn to_core(&self) -> topo_core::pipeline::AdvancedParams {
-        topo_core::pipeline::AdvancedParams {
-            coarse_res_m: self.coarse_res_m,
-            hydro_z_limit_m: self.hydro_z_limit_m,
-            scale_growth_threshold: self.scale_growth_threshold,
-            low_relief_m: self.low_relief_m,
-            hill_elevation_max_m: self.hill_elevation_max_m,
-            stream_areas_km2: [self.stream_area_1, self.stream_area_2, self.stream_area_3, self.stream_area_4],
-        }
-    }
 }
 
 impl Params {
     fn defaults() -> Self {
-        Params {
+        let d = topo_core::pipeline::Params::default();
+        Self {
             dem_path: String::new(),
             out_dir: String::new(),
-            precision_idx: 1,
-            basin_tendency_idx: 1,
-            basin_min_area_mu: 100.0,
-            strength_idx: 1,
-            write_diagnostics: true,
-            advanced: AdvancedUi::defaults(),
+            hill_elev_max_m: d.hill_elev_max_m,
+            hill_relief_max_m: d.hill_relief_max_m,
+            basin_min_ha: d.basin_min_ha,
+            basin_min_width_m: d.basin_min_width_m,
+            basin_slope_guard_deg: d.basin_slope_guard_deg,
+            write_diagnostics: d.write_diagnostics,
         }
     }
-    fn strength(&self) -> f64 {
-        [0.6, 1.0, 1.5][self.strength_idx.min(2)]
-    }
+
     fn to_core(&self) -> topo_core::pipeline::Params {
         topo_core::pipeline::Params {
             dem_path: self.dem_path.clone(),
             out_dir: self.out_dir.clone(),
-            precision: [
-                topo_core::pipeline::PrecisionPreset::Fast,
-                topo_core::pipeline::PrecisionPreset::Standard,
-                topo_core::pipeline::PrecisionPreset::Detailed,
-            ][self.precision_idx.min(2)],
-            basin_tendency: [
-                topo_core::pipeline::BasinTendency::Strict,
-                topo_core::pipeline::BasinTendency::Standard,
-                topo_core::pipeline::BasinTendency::Loose,
-            ][self.basin_tendency_idx.min(2)],
-            basin_min_area_m2: self.basin_min_area_mu * 666.6667,
-            postprocess_strength: self.strength(),
+            hill_elev_max_m: self.hill_elev_max_m,
+            hill_relief_max_m: self.hill_relief_max_m,
+            basin_min_ha: self.basin_min_ha,
+            basin_min_width_m: self.basin_min_width_m,
+            basin_slope_guard_deg: self.basin_slope_guard_deg,
             write_diagnostics: self.write_diagnostics,
-            advanced: self.advanced.to_core(),
         }
     }
 }
-
 
 enum WorkerMsg {
     Progress(String, f32, String),
     Done(String, Vec<(u8, f64)>),
     Failed(String),
-    /// (代号, 高程rgba, 阴影rgba, w, h): DEM 双预览
     DemPreview(u64, Vec<u8>, Vec<u8>, usize, usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
-#[allow(dead_code)]
 enum Layer {
     Dem,
     DemShade,
     Terrain,
     Subclass,
     Confidence,
-    AdaptiveScale,
-    Hand,
-    RelativePosition,
+    HRel,
+    ZMacro,
+    RelMacro,
+    Tpi300,
+    Tpi1800,
+    SlopeSmooth,
     BasinMask,
-    StreamReach,
-    MountainUnit,
-    FineNtpi,
-    QFused,
-    QHydro,
-    QUnit,
-    BasinClosed,
-    BasinOpen,
-    BasinObjectId,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -187,12 +128,11 @@ struct StatRow {
     area_km2: f64,
 }
 
-
 // ============================== 主题/字体 ==============================
 fn apply_theme(ctx: &egui::Context) {
     let mut st = egui::Style::default();
     let v = &mut st.visuals;
-    v.dark_mode = true;
+    v.dark_mode = false;
     v.panel_fill = theme::BG_PANEL;
     v.extreme_bg_color = theme::BG_WIN;
     v.window_fill = theme::BG_CARD;
@@ -271,13 +211,13 @@ fn card<R>(
             ui.add_space(2.0);
             body(ui)
         })
-    .inner
+        .inner
 }
 
 fn row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal(|ui| {
         ui.add_sized(
-            [148.0, 18.0],
+            [168.0, 18.0],
             egui::Label::new(egui::RichText::new(label).color(theme::TEXT_SUB)),
         );
         add(ui)
@@ -285,11 +225,15 @@ fn row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) 
     .inner
 }
 
-fn num_f32(ui: &mut egui::Ui, label: &str, v: &mut f32, step: f32) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).small());
-        ui.add_space(4.0);
-        ui.add(egui::DragValue::new(v).speed(step));
+fn num(ui: &mut egui::Ui, label: &str, v: &mut f64, speed: f64) {
+    row(ui, label, |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add_sized(
+                [ui.available_width(), 20.0],
+                egui::DragValue::new(v).speed(speed).max_decimals(2),
+            )
+        });
     });
 }
 
@@ -306,23 +250,26 @@ fn topogray(path: &std::path::Path, max_w: usize) -> Option<(Vec<u8>, usize, usi
     let (data, meta) = topo_core::geotiff::read_f32(path).ok()?;
     let w = meta.width as usize;
     let h = meta.height as usize;
-    let fin: Vec<f32> = data.iter().copied().filter(|v| v.is_finite()).collect();
-    if fin.is_empty() {
+    let mut srt: Vec<f32> = data.iter().copied().filter(|v| v.is_finite()).collect();
+    if srt.is_empty() {
         return None;
     }
-    let mut srt = fin.clone();
-    srt.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    srt.sort_by(|a, b| a.total_cmp(b));
     let lo = srt[srt.len() / 20];
     let hi = srt[srt.len() * 19 / 20];
     let span = (hi - lo).max(1e-6);
     let step = (w / max_w).max(1);
-    let nw = w / step;
-    let nh = h / step;
+    let nw = (w / step).max(1);
+    let nh = (h / step).max(1);
     let mut out = vec![0u8; nw * nh * 4];
     for y in 0..nh {
         for x in 0..nw {
-            let v = data[(y * step) * w + x * step];
-            let g = if v.is_finite() { ((v - lo) / span * 255.0).clamp(0.0, 255.0) as u8 } else { 0 };
+            let v = data[(y * step).min(h - 1) * w + (x * step).min(w - 1)];
+            let g = if v.is_finite() {
+                ((v - lo) / span * 255.0).clamp(0.0, 255.0) as u8
+            } else {
+                0
+            };
             let o = (y * nw + x) * 4;
             out[o] = g;
             out[o + 1] = g;
@@ -333,28 +280,18 @@ fn topogray(path: &std::path::Path, max_w: usize) -> Option<(Vec<u8>, usize, usi
     Some((out, nw, nh))
 }
 
-fn horizontal_choice(ui: &mut egui::Ui, label: &str, opts: &[&str], sel: &mut usize) {
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).small());
-        ui.add_space(4.0);
-        for (i, opt) in opts.iter().enumerate() {
-            if ui
-                .selectable_label(*sel == i, egui::RichText::new((*opt).to_string()).small())
-                .clicked()
-            {
-                *sel = i;
-            }
-        }
-    });
-}
-
-fn num(ui: &mut egui::Ui, label: &str, v: &mut f64, speed: f64) {
-    row(ui, label, |ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.add_sized([ui.available_width(), 20.0], egui::DragValue::new(v).speed(speed).max_decimals(2))
-        });
-    });
+fn load_u8_cmap_texture(
+    ctx: &egui::Context,
+    name: &str,
+    path: &std::path::Path,
+) -> Option<egui::TextureHandle> {
+    let (data, w, h) = topo_core::geotiff::read_u8_preview(path, 1600).ok()?;
+    let rgba = colorize(&data);
+    Some(ctx.load_texture(
+        name,
+        egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba),
+        egui::TextureOptions::LINEAR,
+    ))
 }
 
 fn status_pill(ui: &mut egui::Ui, running: bool, stage: &str, pct: f32) {
@@ -379,8 +316,8 @@ fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
     let size = egui::vec2(ui.available_width(), 34.0);
     ui.add_enabled(
         enabled,
-        egui::Button::new(egui::RichText::new(text).strong().size(14.5))
-            .fill(if enabled { theme::ACCENT_DIM } else { theme::BG_INPUT })
+        egui::Button::new(egui::RichText::new(text).strong().size(14.5).color(egui::Color32::WHITE))
+            .fill(if enabled { theme::ACCENT_DIM } else { theme::TEXT_DIM })
             .corner_radius(8.0)
             .min_size(size),
     )
@@ -432,7 +369,7 @@ struct App {
     stats: Vec<StatRow>,
     tex_terrain: Option<egui::TextureHandle>,
     tex_sub: Option<egui::TextureHandle>,
-    tex_extra: [Option<egui::TextureHandle>; 13],
+    tex_extra: [Option<egui::TextureHandle>; 8],
     tex_dem: Option<egui::TextureHandle>,
     tex_dem_shade: Option<egui::TextureHandle>,
     dem_rx: Option<Receiver<WorkerMsg>>,
@@ -463,9 +400,7 @@ impl App {
             stats: Vec::new(),
             tex_terrain: None,
             tex_sub: None,
-            tex_extra: [
-                None, None, None, None, None, None, None, None, None, None, None, None, None,
-            ],
+            tex_extra: [None, None, None, None, None, None, None, None],
             tex_dem: None,
             tex_dem_shade: None,
             dem_rx: None,
@@ -475,7 +410,7 @@ impl App {
             view_scale: 0.12,
             view_ox: 0.0,
             view_oy: 0.0,
-            data_wh: (14831.0, 9058.0),
+            data_wh: (1000.0, 1000.0),
         };
         if std::env::var("TOPOSUITE_PAGE").as_deref() == Ok("docs") {
             app.page = Page::ParamDocs;
@@ -487,18 +422,13 @@ impl App {
             }
         }
         if let Ok(demo) = std::env::var("TOPOSUITE_DEMO") {
-            app.params.dem_path = demo.clone();
-            if let Ok(outd) = std::env::var("TOPOSUITE_OUT") {
-                app.params.out_dir = outd;
-            } else {
-                app.params.out_dir = "demo_out".into();
-            }
+            app.params.dem_path = demo;
+            app.params.out_dir = std::env::var("TOPOSUITE_OUT").unwrap_or_else(|_| "demo_out".into());
             app.request_start = true;
         }
         app
     }
 
-    /// 后台加载 DEM 并生成山体阴影预览纹理
     fn spawn_dem_preview(&mut self, path: String, ctx: &egui::Context) {
         self.dem_gen += 1;
         self.dem_loading = true;
@@ -509,16 +439,12 @@ impl App {
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let res = (|| -> Result<(Vec<u8>, Vec<u8>, usize, usize), String> {
-                let (dem, meta) =
-                    topo_core::geotiff::read_f32(&path).map_err(|e| e.to_string())?;
+                let (dem, meta) = topo_core::geotiff::read_f32(&path).map_err(|e| e.to_string())?;
                 let (w, h) = (meta.width as usize, meta.height as usize);
                 let res_m = meta.resolution();
-                // 预览目标 ~1600px 宽; 降采样后立即释放原始大数组
                 let (small, sw, sh) = if w > 1600 {
                     let dst = res_m * (w as f64 / 1600.0);
-                    let (s, sw2, sh2) =
-                        topo_core::terrain::box_downsample(&dem, w, h, res_m, dst);
-                    (s, sw2, sh2)
+                    topo_core::terrain::box_downsample(&dem, w, h, res_m, dst)
                 } else {
                     (dem, w, h)
                 };
@@ -579,6 +505,7 @@ impl App {
         self.log.clear();
         self.result_summary = None;
         self.stats.clear();
+        self.tex_extra = [None, None, None, None, None, None, None, None];
         let (tx, rx): (Sender<WorkerMsg>, Receiver<WorkerMsg>) = channel();
         self.rx = Some(rx);
         let cancel = Arc::clone(&self.cancel);
@@ -603,7 +530,6 @@ impl App {
                     let _ = tx.send(WorkerMsg::Failed(format!("{e}")));
                 }
             }
-            // DemPreview 走独立通道(dem_rx), 该通道不会收到
             ctx2.request_repaint();
         }));
     }
@@ -623,7 +549,7 @@ impl App {
                     WorkerMsg::DemPreview(..) => {}
                     WorkerMsg::Done(report, stats) => {
                         self.result_summary = Some(report);
-                        self.log.push(("✓ 划分完成, 成果已写入输出目录".into(), false));
+                        self.log.push(("✓ Proto-B v2 划分完成, 成果已写入输出目录".into(), false));
                         let base = std::path::Path::new(&self.params.out_dir);
                         if let Ok((data, w, h)) = topo_core::geotiff::read_u8_preview(
                             base.join("terrain_position.tif"),
@@ -636,27 +562,17 @@ impl App {
                                 egui::TextureOptions::LINEAR,
                             ));
                             self.data_wh = (w as f32, h as f32);
-                            let names = [
-                                (1u8, "山间盆地", theme::CLASS_COLORS[0].2),
-                                (6, "山地坡上", theme::CLASS_COLORS[4].2),
-                                (7, "山地坡中", theme::CLASS_COLORS[5].2),
-                                (8, "山地坡下", theme::CLASS_COLORS[6].2),
-                                (3, "丘陵上部", theme::CLASS_COLORS[1].2),
-                                (4, "丘陵中部", theme::CLASS_COLORS[2].2),
-                                (5, "丘陵下部", theme::CLASS_COLORS[3].2),
-                            ];
-                            self.stats = stats
+                            self.stats = theme::CLASS_COLORS
                                 .iter()
-                                .filter_map(|(c, a)| {
-                                    names.iter().find(|(k, _, _)| k == c).map(|(_, n, col)| StatRow {
-                                        name: n,
+                                .filter_map(|(code, name, col)| {
+                                    stats.iter().find(|(c, _)| c == code).map(|(_, a)| StatRow {
+                                        name,
                                         color: *col,
                                         area_km2: *a,
                                     })
                                 })
                                 .collect();
                             self.layer = Layer::Terrain;
-                            // 自适应画布(预览2400宽)
                             self.view_scale = ((1180.0 / w as f32).min(600.0 / h as f32)).max(0.02);
                             self.view_ox = 0.0;
                             self.view_oy = 0.0;
@@ -683,7 +599,6 @@ impl App {
         }
     }
 
-    // ---------- 左侧面板: 导航 + 页面 ----------
     fn params_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 8.0) / 2.0;
@@ -714,12 +629,11 @@ impl App {
         }
     }
 
-    // ---------- 参数详解页面 ----------
     fn docs_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "以下为全部判断指标的详细说明：每个参数控制划分结果的一个方面。                     先阅读分组说明理解其地貌含义，再按研究区实际情况调整；                     拿不准时保持默认值——默认值已与本区验证成果对齐。",
+                    "TerraPos v0.2.0 采用西南区耕地质量评价官方 Proto-B v2 引擎（与新增耕地辅助工具 1:1 数值对齐）：精确输出 8 类地形部位（含山间盆地 1、宽谷盆地 2、丘陵下/中/上 3/4/5、山地坡下/中/上 6/7/8）。拿不准时请保持默认值。",
                 )
                 .color(theme::TEXT_SUB)
                 .small(),
@@ -734,8 +648,7 @@ impl App {
                     .outer_margin(egui::Margin { bottom: 8, ..Default::default() })
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let (r, _) = ui
-                                .allocate_exact_size(egui::vec2(3.5, 16.0), egui::Sense::hover());
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(3.5, 16.0), egui::Sense::hover());
                             ui.painter().rect_filled(r, 2.0, *accent);
                             ui.label(egui::RichText::new(*group).strong().color(*accent));
                         });
@@ -748,9 +661,7 @@ impl App {
                             .default_open(true)
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("默认").small().color(theme::TEXT_DIM),
-                                    );
+                                    ui.label(egui::RichText::new("默认").small().color(theme::TEXT_DIM));
                                     ui.label(
                                         egui::RichText::new(item.default)
                                             .monospace()
@@ -759,167 +670,134 @@ impl App {
                                     );
                                 });
                                 ui.label(egui::RichText::new(item.what).small());
-                                ui.label(
-                                    egui::RichText::new(item.effect).small().color(theme::TEXT_SUB),
-                                );
+                                ui.label(egui::RichText::new(item.effect).small().color(theme::TEXT_SUB));
                                 ui.add_space(2.0);
                             });
                         }
                     });
             }
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new(
-                    "提示：坝子最低宽度、坡上/坡下阈值、山体单元窗口是对结果影响最大的三个旋钮；                     其余参数多数区域保持默认即可。",
-                )
-                .small()
-                .color(theme::TEXT_DIM),
-            );
         });
     }
 
     fn workbench_panel(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            // DEM 预览未完成时禁用运行: 避免预览线程与管线并发各持一份全量 DEM
-            let can_run =
-                !self.params.dem_path.is_empty() && !self.params.out_dir.is_empty() && !self.dem_loading;
+        let can_run =
+            !self.params.dem_path.is_empty() && !self.params.out_dir.is_empty() && !self.dem_loading;
 
-            card(ui, theme::SEC[0], "01", "数据导入", |ui| {
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 30.0],
-                        egui::Button::new("🗂  选择 DEM GeoTIFF..."),
-                    )
-                    .clicked()
+        card(ui, theme::SEC[0], "01", "数据导入", |ui| {
+            if ui
+                .add_sized([ui.available_width(), 30.0], egui::Button::new("🗂  选择 DEM GeoTIFF..."))
+                .clicked()
+            {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("GeoTIFF", &["tif", "tiff"])
+                    .pick_file()
                 {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("GeoTIFF", &["tif", "tiff"])
-                        .pick_file()
-                    {
-                        self.params.dem_path = p.display().to_string();
-                        if self.params.out_dir.is_empty() {
-                            // 默认输出到程序所在目录(而非栅格所在位置)
-                            let base = std::env::current_exe()
-                                .ok()
-                                .and_then(|e| e.parent().map(|d| d.to_path_buf()))
-                                .or_else(|| p.parent().map(|d| d.to_path_buf()))
-                                .unwrap_or_else(|| std::path::PathBuf::from("."));
-                            self.params.out_dir = base.join("topo_out").display().to_string();
-                        }
-                        self.spawn_dem_preview(self.params.dem_path.clone(), ui.ctx());
+                    self.params.dem_path = p.display().to_string();
+                    if self.params.out_dir.is_empty() {
+                        let base = std::env::current_exe()
+                            .ok()
+                            .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+                            .or_else(|| p.parent().map(|d| d.to_path_buf()))
+                            .unwrap_or_else(|| std::path::PathBuf::from("."));
+                        self.params.out_dir = base.join("topo_out").display().to_string();
                     }
+                    self.spawn_dem_preview(self.params.dem_path.clone(), ui.ctx());
                 }
+            }
+            ui.label(
+                egui::RichText::new(if self.params.dem_path.is_empty() {
+                    "未选择 — 支持 float32 投影米制 GeoTIFF".to_string()
+                } else {
+                    self.params
+                        .dem_path
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .small()
+                .color(if self.params.dem_path.is_empty() {
+                    theme::TEXT_DIM
+                } else {
+                    theme::OK
+                }),
+            );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("输出:").small().color(theme::TEXT_DIM));
                 ui.label(
-                    egui::RichText::new(if self.params.dem_path.is_empty() {
-                        "未选择 — 支持 float32 投影坐标系 GeoTIFF".to_string()
+                    egui::RichText::new(if self.params.out_dir.is_empty() {
+                        "(随 DEM 自动设定)".to_string()
                     } else {
-                        self.params
-                            .dem_path
-                            .rsplit(['\\', '/'])
-                            .next()
-                            .unwrap_or("")
-                            .to_string()
+                        self.params.out_dir.clone()
                     })
                     .small()
-                    .color(if self.params.dem_path.is_empty() {
-                        theme::TEXT_DIM
-                    } else {
-                        theme::OK
-                    }),
+                    .color(theme::TEXT_DIM),
                 );
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("输出:").small().color(theme::TEXT_DIM));
-                    ui.label(
-                        egui::RichText::new(if self.params.out_dir.is_empty() {
-                            "(随 DEM 自动设定)".to_string()
-                        } else {
-                            self.params.out_dir.clone()
-                        })
-                        .small()
-                        .color(theme::TEXT_DIM),
-                    );
-                    if ui.small_button("更改").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                            self.params.out_dir = p.display().to_string();
-                        }
+                if ui.small_button("更改").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        self.params.out_dir = p.display().to_string();
                     }
-                });
+                }
             });
-            ui.add_space(8.0);
-
-            card(ui, theme::SEC[1], "02", "分析方案", |ui| {
-                ui.label(
-                    egui::RichText::new("DEM 自适应分析: 水文骨架 + 坡面单元 + 多尺度形态")
-                        .small()
-                        .color(theme::TEXT_DIM),
-                );
-                horizontal_choice(ui, "分析精细度", &["快速", "标准", "精细"], &mut self.params.precision_idx);
-                horizontal_choice(ui, "盆地保留倾向", &["严格", "标准", "宽松"], &mut self.params.basin_tendency_idx);
-                num(ui, "最小盆地面积 (亩, 不足归坡下)", &mut self.params.basin_min_area_mu, 5.0);
-                horizontal_choice(ui, "后处理强度", &["弱", "标准", "强"], &mut self.params.strength_idx);
-                ui.checkbox(&mut self.params.write_diagnostics, "输出诊断图层 (diagnostics/)");
-            });
-            ui.add_space(8.0);
-
-            egui::Frame::new()
-                .fill(theme::BG_CARD)
-                .stroke(egui::Stroke::new(1.0, theme::STROKE))
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::same(10))
-                .outer_margin(egui::Margin { left: 4, right: 0, top: 0, bottom: 0 })
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (r, _) =
-                            ui.allocate_exact_size(egui::vec2(3.5, 16.0), egui::Sense::hover());
-                        ui.painter().rect_filled(r, 2.0, theme::SEC[5]);
-                        ui.label(egui::RichText::new("03").monospace().color(theme::SEC[5]));
-                        ui.label(egui::RichText::new("高级参数 (研究模式)").strong());
-                    });
-                    egui::CollapsingHeader::new(
-                        egui::RichText::new("展开 ▾").small().color(theme::TEXT_DIM),
-                    )
-                    .id_salt("adv")
-                    .show_unindented(ui, |ui| {
-                        num(ui, "粗层分析分辨率 (m)", &mut self.params.advanced.coarse_res_m, 5.0);
-                        num_f32(ui, "水文最大填深 (m)", &mut self.params.advanced.hydro_z_limit_m, 1.0);
-                        num_f32(ui, "尺度收敛阈值", &mut self.params.advanced.scale_growth_threshold, 0.01);
-                        num_f32(ui, "低起伏判据 (m)", &mut self.params.advanced.low_relief_m, 5.0);
-                        num_f32(ui, "丘陵海拔上限 (m)", &mut self.params.advanced.hill_elevation_max_m, 50.0);
-                        num(ui, "河网等级1 (km²)", &mut self.params.advanced.stream_area_1, 0.05);
-                        num(ui, "河网等级2 (km²)", &mut self.params.advanced.stream_area_2, 0.1);
-                        num(ui, "河网等级3 (km²)", &mut self.params.advanced.stream_area_3, 0.5);
-                        num(ui, "河网等级4 (km²)", &mut self.params.advanced.stream_area_4, 1.0);
-                    });
-                });
-            ui.add_space(10.0);
-
-            if primary_button(
-                ui,
-                if self.running { "计算中…" } else { "▶  运行划分" },
-                can_run && !self.running,
-            ) {
-                self.request_start = true;
-            }
-            ui.add_space(6.0);
-            if ghost_button(ui, "恢复默认参数") {
-                let d = Params::defaults();
-                self.params.precision_idx = d.precision_idx;
-                self.params.basin_tendency_idx = d.basin_tendency_idx;
-                self.params.basin_min_area_mu = d.basin_min_area_mu;
-                self.params.strength_idx = d.strength_idx;
-                self.params.write_diagnostics = d.write_diagnostics;
-                self.params.advanced = d.advanced;
-            }
-            ui.add_space(4.0);
         });
+        ui.add_space(8.0);
+
+        card(ui, theme::SEC[1], "02", "Proto-B v2 宏观与盆地参数", |ui| {
+            ui.label(
+                egui::RichText::new("两级物理解耦：500m 丘山分界 + 对象级盆地 + HC-05 护栏")
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
+            num(ui, "丘山海拔分界 (m)", &mut self.params.hill_elev_max_m, 10.0);
+            num(ui, "深谷起伏上限 (m)", &mut self.params.hill_relief_max_m, 10.0);
+            num(ui, "盆地最小面积 (ha)", &mut self.params.basin_min_ha, 0.5);
+            ui.label(
+                egui::RichText::new(format!("   ≈ {:.1} 亩（默认 10 ha = 150 亩）", self.params.basin_min_ha * 15.0))
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
+            num(ui, "盆地最小全宽 (m)", &mut self.params.basin_min_width_m, 5.0);
+            num(ui, "盆地核心坡度守卫 (°)", &mut self.params.basin_slope_guard_deg, 0.5);
+            ui.checkbox(&mut self.params.write_diagnostics, "输出物理场诊断层 (diagnostics/)");
+        });
+        ui.add_space(8.0);
+
+        card(ui, theme::SEC[2], "03", "标准 8 类编码体系", |ui| {
+            for (_, name, col) in theme::CLASS_COLORS {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 2.0, col);
+                    ui.label(egui::RichText::new(name).small());
+                });
+            }
+        });
+        ui.add_space(10.0);
+
+        if primary_button(
+            ui,
+            if self.running { "计算中…" } else { "▶  运行划分" },
+            can_run && !self.running,
+        ) {
+            self.request_start = true;
+        }
+        ui.add_space(6.0);
+        if ghost_button(ui, "恢复默认参数") {
+            let d = Params::defaults();
+            self.params.hill_elev_max_m = d.hill_elev_max_m;
+            self.params.hill_relief_max_m = d.hill_relief_max_m;
+            self.params.basin_min_ha = d.basin_min_ha;
+            self.params.basin_min_width_m = d.basin_min_width_m;
+            self.params.basin_slope_guard_deg = d.basin_slope_guard_deg;
+            self.params.write_diagnostics = d.write_diagnostics;
+        }
+        ui.add_space(4.0);
     }
 
-    // ---------- 中央预览 ----------
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
         let has_result = self.tex_terrain.is_some();
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(8.0);
             if self.tex_dem.is_some() || self.dem_loading {
                 ui.label(egui::RichText::new("预览").strong());
@@ -927,9 +805,7 @@ impl App {
                 if chip(ui, "DEM 高程", self.layer == Layer::Dem) {
                     self.layer = Layer::Dem;
                 }
-                if self.tex_dem_shade.is_some()
-                    && chip(ui, "DEM 阴影", self.layer == Layer::DemShade)
-                {
+                if self.tex_dem_shade.is_some() && chip(ui, "DEM 阴影", self.layer == Layer::DemShade) {
                     self.layer = Layer::DemShade;
                 }
             }
@@ -940,37 +816,34 @@ impl App {
                     ui.label(egui::RichText::new("结果预览").strong());
                     ui.separator();
                 }
-                if chip(ui, "地形部位", self.layer == Layer::Terrain) {
+                if chip(ui, "地形部位(8类)", self.layer == Layer::Terrain) {
                     self.layer = Layer::Terrain;
                 }
                 if chip(ui, "地貌亚类", self.layer == Layer::Subclass) {
                     self.layer = Layer::Subclass;
                 }
-                let extra_names = [
-                    (Layer::Confidence, "置信度", "terrain_confidence.tif", 0usize),
-                    (Layer::AdaptiveScale, "尺度 R*", "diagnostics/adaptive_scale_m.tif", 1),
-                    (Layer::Hand, "HAND", "diagnostics/hand_m.tif", 2),
-                    (Layer::QFused, "融合位置 q", "diagnostics/q_fused.tif", 3),
-                    (Layer::BasinMask, "盆地", "diagnostics/basin_mask.tif", 4),
-                    (Layer::FineNtpi, "细 NTPI", "diagnostics/normalized_tpi_fine.tif", 5),
-                    (Layer::QHydro, "q_hydro", "diagnostics/q_hydro.tif", 6),
-                    (Layer::QUnit, "q_unit", "diagnostics/q_unit.tif", 7),
-                    (Layer::StreamReach, "河段 reach", "diagnostics/stream_reach.tif", 8),
-                    (Layer::MountainUnit, "山体单元", "diagnostics/mountain_unit.tif", 9),
-                    (Layer::BasinClosed, "闭合盆候选", "diagnostics/basin_closed_candidate.tif", 10),
-                    (Layer::BasinOpen, "宽谷候选", "diagnostics/basin_open_valley_candidate.tif", 11),
-                    (Layer::BasinObjectId, "盆地对象", "diagnostics/basin_object_id.tif", 12),
+                let extra_layers: [(Layer, &str, &str, usize, bool); 8] = [
+                    (Layer::Confidence, "置信度", "terrain_confidence.tif", 0, false),
+                    (Layer::HRel, "相对坡位 h_rel", "diagnostics/h_rel.tif", 1, false),
+                    (Layer::ZMacro, "宏观高程 z_macro", "diagnostics/z_macro.tif", 2, false),
+                    (Layer::RelMacro, "1km 起伏", "diagnostics/rel_macro.tif", 3, false),
+                    (Layer::Tpi300, "TPI 300m", "diagnostics/tpi300.tif", 4, false),
+                    (Layer::Tpi1800, "TPI 1800m", "diagnostics/tpi1800.tif", 5, false),
+                    (Layer::SlopeSmooth, "平滑坡度", "diagnostics/slope_smooth.tif", 6, false),
+                    (Layer::BasinMask, "盆地掩膜", "diagnostics/basin_mask.tif", 7, true),
                 ];
-                for (layer_kind, label, rel, slot) in extra_names {
-                    if chip(ui, label, self.layer == layer_kind) {
-                        let base = std::path::Path::new(&self.params.out_dir);
-                        let path = base.join(rel);
+                for (lk, label, rel, slot, is_u8_cmap) in extra_layers {
+                    if chip(ui, label, self.layer == lk) {
+                        let path = std::path::Path::new(&self.params.out_dir).join(rel);
                         if self.tex_extra[slot].is_none() {
-                            self.tex_extra[slot] =
-                                load_gray_texture(ui.ctx(), label, &path);
+                            self.tex_extra[slot] = if is_u8_cmap {
+                                load_u8_cmap_texture(ui.ctx(), label, &path)
+                            } else {
+                                load_gray_texture(ui.ctx(), label, &path)
+                            };
                         }
                         if self.tex_extra[slot].is_some() {
-                            self.layer = layer_kind;
+                            self.layer = lk;
                         }
                     }
                 }
@@ -1001,19 +874,13 @@ impl App {
             Layer::Terrain => &self.tex_terrain,
             Layer::Subclass => &self.tex_sub,
             Layer::Confidence => &self.tex_extra[0],
-            Layer::AdaptiveScale => &self.tex_extra[1],
-            Layer::Hand => &self.tex_extra[2],
-            Layer::RelativePosition => &self.tex_extra[3],
-            Layer::BasinMask => &self.tex_extra[4],
-            Layer::FineNtpi => &self.tex_extra[5],
-            Layer::QHydro => &self.tex_extra[6],
-            Layer::QUnit => &self.tex_extra[7],
-            Layer::StreamReach => &self.tex_extra[8],
-            Layer::MountainUnit => &self.tex_extra[9],
-            Layer::BasinClosed => &self.tex_extra[10],
-            Layer::BasinOpen => &self.tex_extra[11],
-            Layer::BasinObjectId => &self.tex_extra[12],
-            Layer::QFused => &self.tex_extra[3],
+            Layer::HRel => &self.tex_extra[1],
+            Layer::ZMacro => &self.tex_extra[2],
+            Layer::RelMacro => &self.tex_extra[3],
+            Layer::Tpi300 => &self.tex_extra[4],
+            Layer::Tpi1800 => &self.tex_extra[5],
+            Layer::SlopeSmooth => &self.tex_extra[6],
+            Layer::BasinMask => &self.tex_extra[7],
         };
         if let Some(tex) = tex {
             if resp.hovered() {
@@ -1024,8 +891,8 @@ impl App {
                     let mx = (mouse.x - self.view_ox * self.view_scale) / self.view_scale;
                     let my = (mouse.y - self.view_oy * self.view_scale) / self.view_scale;
                     self.view_scale = (self.view_scale * f).clamp(0.008, 1.0);
-                    self.view_ox = mouse.x - mx * self.view_scale;
-                    self.view_oy = mouse.y - my * self.view_scale;
+                    self.view_ox = (mouse.x - mx * self.view_scale) / self.view_scale;
+                    self.view_oy = (mouse.y - my * self.view_scale) / self.view_scale;
                 }
             }
             if resp.dragged() {
@@ -1044,53 +911,53 @@ impl App {
                 egui::Color32::WHITE,
             );
 
-            // 浮动图例(左下); DEM 阴影为灰度无图例
-            let items: Vec<(&str, egui::Color32)> = if matches!(self.layer, Layer::Dem | Layer::DemShade)
-            {
-                Vec::new()
-            } else if self.layer == Layer::Terrain {
-                theme::CLASS_COLORS
+            let items: Vec<(&str, egui::Color32)> = match self.layer {
+                Layer::Dem | Layer::DemShade => Vec::new(),
+                Layer::Terrain | Layer::BasinMask => theme::CLASS_COLORS
                     .iter()
-                    .filter(|(c, _, _)| *c != 2)
                     .map(|(_, n, c)| (*n, *c))
-                    .collect()
-            } else {
-                vec![
+                    .collect(),
+                Layer::Subclass => vec![
                     ("低丘", egui::Color32::from_rgb(180, 230, 150)),
                     ("高丘", egui::Color32::from_rgb(110, 195, 110)),
                     ("低山", egui::Color32::from_rgb(250, 225, 130)),
                     ("中山", egui::Color32::from_rgb(235, 170, 90)),
                     ("高山", egui::Color32::from_rgb(205, 110, 75)),
                     ("极高山", egui::Color32::from_rgb(150, 65, 60)),
-                    ("平坝", egui::Color32::from_rgb(85, 185, 235)),
-                ]
+                    ("盆地", egui::Color32::from_rgb(85, 185, 235)),
+                ],
+                _ => Vec::new(),
             };
-            let lg_h = items.len() as f32 * 18.0 + 12.0;
-            let lg_rect = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + 10.0, rect.bottom() - lg_h - 10.0),
-                egui::vec2(126.0, lg_h),
-            );
             if !items.is_empty() {
-            painter.rect_filled(
-                lg_rect,
-                6.0,
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 242),
-            );
-            painter.rect_stroke(lg_rect, 6.0, egui::Stroke::new(1.0, theme::STROKE), egui::StrokeKind::Inside);
-            for (i, (name, col)) in items.iter().enumerate() {
-                let p = lg_rect.left_top() + egui::vec2(10.0, 9.0 + i as f32 * 18.0);
-                painter.rect_filled(egui::Rect::from_min_size(p, egui::vec2(12.0, 12.0)), 3.0, *col);
-                painter.text(
-                    p + egui::vec2(18.0, 6.0),
-                    egui::Align2::LEFT_CENTER,
-                    *name,
-                    egui::FontId::proportional(12.0),
-                    theme::TEXT,
+                let lg_h = items.len() as f32 * 18.0 + 12.0;
+                let lg_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 10.0, rect.bottom() - lg_h - 10.0),
+                    egui::vec2(126.0, lg_h),
                 );
-            }
+                painter.rect_filled(
+                    lg_rect,
+                    6.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 242),
+                );
+                painter.rect_stroke(
+                    lg_rect,
+                    6.0,
+                    egui::Stroke::new(1.0, theme::STROKE),
+                    egui::StrokeKind::Inside,
+                );
+                for (i, (name, col)) in items.iter().enumerate() {
+                    let p = lg_rect.left_top() + egui::vec2(10.0, 9.0 + i as f32 * 18.0);
+                    painter.rect_filled(egui::Rect::from_min_size(p, egui::vec2(12.0, 12.0)), 3.0, *col);
+                    painter.text(
+                        p + egui::vec2(18.0, 6.0),
+                        egui::Align2::LEFT_CENTER,
+                        *name,
+                        egui::FontId::proportional(12.0),
+                        theme::TEXT,
+                    );
+                }
             }
         } else if self.dem_loading {
-            // DEM 预览加载中
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1099,7 +966,6 @@ impl App {
                 theme::TEXT_SUB,
             );
         } else if self.running {
-            // 运行中大进度
             let c = rect.center();
             let bar_rect =
                 egui::Rect::from_center_size(c + egui::vec2(0.0, 40.0), egui::vec2(380.0, 10.0));
@@ -1134,7 +1000,6 @@ impl App {
                 theme::TEXT_DIM,
             );
         } else {
-            // 空状态引导
             let c = rect.center();
             let badge_c = c + egui::vec2(0.0, -110.0);
             painter.rect_filled(
@@ -1156,14 +1021,14 @@ impl App {
             painter.text(
                 c + egui::vec2(0.0, -30.0),
                 egui::Align2::CENTER_CENTER,
-                "从 DEM 划分 8 类地形部位",
+                "Proto-B v2 · 从 DEM 划分 8 类地形部位",
                 egui::FontId::proportional(19.0),
                 theme::TEXT,
             );
             let steps = [
-                ("1", "导入 DEM", "float32 GeoTIFF, 投影坐标系"),
-                ("2", "调整参数", "盆地宽度/坡度阈值等, 均可默认"),
-                ("3", "运行划分", "输出 8 类部位 + 地貌亚类栅格"),
+                ("1", "导入 DEM", "float32 投影米制 GeoTIFF"),
+                ("2", "核对参数", "默认对齐西南区官方口径"),
+                ("3", "运行划分", "输出 8 类栅格 + 报告 + 诊断"),
             ];
             for (i, (n, t, s)) in steps.iter().enumerate() {
                 let p = c + egui::vec2(-210.0 + i as f32 * 170.0, 40.0);
@@ -1173,7 +1038,7 @@ impl App {
                     egui::Align2::CENTER_CENTER,
                     *n,
                     egui::FontId::proportional(12.0),
-                    egui::Color32::from_rgb(10, 12, 16),
+                    egui::Color32::WHITE,
                 );
                 painter.text(
                     p + egui::vec2(0.0, 8.0),
@@ -1193,14 +1058,13 @@ impl App {
             painter.text(
                 c + egui::vec2(0.0, 110.0),
                 egui::Align2::CENTER_CENTER,
-                "点击左侧「运行划分」开始 · 示例 DEM 已随包附带(sample/)",
+                "选择左侧 DEM GeoTIFF 后点击「运行划分」开始（亦支持 --cli 无头批处理）",
                 egui::FontId::proportional(12.0),
                 theme::TEXT_DIM,
             );
         }
     }
 
-    // ---------- 统计卡带 ----------
     fn stats_strip(&mut self, ui: &mut egui::Ui) {
         if self.stats.is_empty() {
             return;
@@ -1218,12 +1082,13 @@ impl App {
                     .fold(0f64, f64::max)
                     .max(1e-9);
                 ui.horizontal(|ui| {
+                    let n = self.stats.len().max(1) as f32;
                     for s in &self.stats {
-                        let w = (ui.available_width() - 30.0) / self.stats.len() as f32;
+                        let w = ((ui.available_width() - 32.0) / n).max(80.0);
                         egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(6, 6))
+                            .inner_margin(egui::Margin::symmetric(4, 4))
                             .show(ui, |ui| {
-                                ui.set_min_width(w - 12.0);
+                                ui.set_min_width(w - 10.0);
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new("■").color(s.color).small());
                                     ui.label(egui::RichText::new(s.name).small());
@@ -1233,18 +1098,22 @@ impl App {
                                         .monospace()
                                         .strong(),
                                 );
-                                let frac = (s.area_km2 / max_area).clamp(0.02, 1.0);
-                                let (r, _) = ui
-                                    .allocate_exact_size(egui::vec2(w - 26.0, 4.0), egui::Sense::hover());
-                                ui.painter().rect_filled(r, 2.0, theme::BG_INPUT);
-                                ui.painter().rect_filled(
-                                    egui::Rect::from_min_size(
-                                        r.left_top(),
-                                        egui::vec2(r.width() * frac as f32, 4.0),
-                                    ),
-                                    2.0,
-                                    s.color,
+                                let frac = (s.area_km2 / max_area).clamp(0.0, 1.0);
+                                let (r, _) = ui.allocate_exact_size(
+                                    egui::vec2((w - 22.0).max(40.0), 4.0),
+                                    egui::Sense::hover(),
                                 );
+                                ui.painter().rect_filled(r, 2.0, theme::BG_WIN);
+                                if frac > 0.0 {
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_size(
+                                            r.left_top(),
+                                            egui::vec2(r.width() * frac as f32, 4.0),
+                                        ),
+                                        2.0,
+                                        s.color,
+                                    );
+                                }
                             });
                     }
                 });
@@ -1255,15 +1124,17 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 持续重绘: egui 默认按需重绘, 文件对话框/resize 事件竞争会留下
-        // 未重绘的陈旧缓冲区(表现为局部黑色条带); 每帧请求重绘彻底消除。
         ctx.request_repaint();
         self.poll_worker(ctx);
         self.poll_dem(ctx);
 
-        // 顶栏
         egui::TopBottomPanel::top("top")
-            .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::symmetric(12, 8)).stroke(egui::Stroke::new(1.0, theme::STROKE)))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .stroke(egui::Stroke::new(1.0, theme::STROKE)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
@@ -1276,11 +1147,12 @@ impl eframe::App for App {
                         egui::Color32::WHITE,
                     );
                     ui.vertical(|ui| {
-                        ui.set_min_width(180.0);
+                        ui.set_min_width(240.0);
                         ui.label(egui::RichText::new("TerraPos").strong().size(17.0));
                         ui.label(
                             egui::RichText::new(format!(
-                                "地形部位划分工具 · 西南区 8 部位 · 构建 {}",
+                                "v{} · Proto-B v2 西南区 8 部位 · 构建 {}",
+                                env!("CARGO_PKG_VERSION"),
                                 env!("BUILD_STAMP")
                             ))
                             .small()
@@ -1300,10 +1172,13 @@ impl eframe::App for App {
                 });
             });
 
-        // 左侧参数
         egui::SidePanel::left("params")
-            .exact_width(348.0)
-            .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::symmetric(8, 8)))
+            .exact_width(356.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(8, 8)),
+            )
             .resizable(false)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1311,10 +1186,13 @@ impl eframe::App for App {
                 });
             });
 
-        // 底部日志
         egui::TopBottomPanel::bottom("log")
             .height_range(egui::Rangef::new(96.0, 200.0))
-            .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::symmetric(8, 6)))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
             .show(ctx, |ui| {
                 if !self.running {
                     if let Some(s) = &self.result_summary {
@@ -1330,14 +1208,12 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
                     for (l, is_err) in &self.log {
                         ui.monospace(
-                            egui::RichText::new(l)
-                                .color(if *is_err { theme::ERR } else { theme::TEXT_SUB }),
+                            egui::RichText::new(l).color(if *is_err { theme::ERR } else { theme::TEXT_SUB }),
                         );
                     }
                 });
             });
 
-        // 中央: 统计卡带 + 预览
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG_WIN).inner_margin(egui::Margin::same(6)))
             .show(ctx, |ui| {
@@ -1359,12 +1235,12 @@ impl eframe::App for App {
 fn colorize(class: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(class.len() * 4);
     for &c in class {
-        let col = theme::CLASS_COLORS
-            .iter()
-            .find(|(k, _, _)| *k == c)
-            .map(|x| x.2)
-            .unwrap_or(egui::Color32::from_rgb(12, 13, 16));
-        v.extend_from_slice(&[col.r(), col.g(), col.b(), 255]);
+        let col = if (c as usize) < topo_core::proto_b_v2::COLORMAP_RGB.len() {
+            topo_core::proto_b_v2::COLORMAP_RGB[c as usize]
+        } else {
+            [12, 13, 16]
+        };
+        v.extend_from_slice(&[col[0], col[1], col[2], 255]);
     }
     v
 }
@@ -1395,151 +1271,74 @@ fn colorize_sub(class: &[u8]) -> Vec<u8> {
 struct ParamDoc {
     name: &'static str,
     default: &'static str,
-    /// 该参数控制什么(地貌含义)
     what: &'static str,
-    /// 调整方向与影响
     effect: &'static str,
 }
 
 const PARAM_DOCS: &[(&str, egui::Color32, &[ParamDoc])] = &[
     (
-        "六级坡位与海拔分区",
-        theme::SEC[2],
+        "Level-1A · 丘山宏观分界",
+        theme::SEC[0],
         &[
             ParamDoc {
-                name: "六级坡位",
-                default: "HAND 频率分位自适应",
-                what: "坡位栅格分六级：1 山谷、2 坡下、3 平坡、4 坡中、5 坡上、6 山脊。分级阈值取 HAND 的 10%/35%/85%/95% 频率分位，随区域自适应；坡度小于 3° 的缓坡面判为平坡，坡度 20° 以上的陡坡上调一档。",
-                effect: "无需调整；分级随数据自动适应区域地形起伏幅度。",
+                name: "丘山海拔分界 (hill_elev_max_m)",
+                default: "500.0 m",
+                what: "采用 60 m 粗层高斯平滑宏观高程 z_macro 划定西南区官方 500 m 丘山边界，显著抑制原始等高线微孤岛与锯齿。",
+                effect: "z_macro < 500 m 且 1 km 起伏 <= 500 m 归丘陵（无盆地，低平阶地/坡麓归丘陵下部）；否则归山地。",
             },
             ParamDoc {
-                name: "海拔分区",
-                default: "500 / 800 / 1200 m",
-                what: "叠加用的海拔分区：1 <500m(丘陵)、2 500-800m、3 800-1200m、4 ≥1200m。坝子落在海拔 1/2 区为宽谷盆地、第 3 区为山间盆地。",
-                effect: "固定口径，与参考脚本一致，不作为界面参数。",
-            },
-            ParamDoc {
-                name: "坡位叠加分档",
-                default: "S1,2=下 S3,4=中 S5,6=上",
-                what: "最终组合时六级坡位的归档规则：山谷+坡下归「下部」，平坡+坡中归「中部」，坡上+山脊归「上部」，再与丘陵(海拔一区)/山地相乘得到部位 3-8。",
-                effect: "固定口径，与参考脚本一致，不作为界面参数。",
-            },
-            ParamDoc {
-                name: "阶地修正",
-                default: "坡度<2° 且 HAND<80m",
-                what: "同时满足时判为坡下——对应规则中坡下包含低阶地、高阶地、坡麓、河漫滩与谷底排水线的口径。",
-                effect: "收紧（坡度阈值更小/HAND 更小）则阶地更多归入坡中；放宽则河谷两侧平缓带更多划入坡下。",
+                name: "深谷起伏上限 (hill_relief_max_m)",
+                default: "500.0 m",
+                what: "在 60 m 粗层对 300 m 交替序列滤波 (ASF) 表面计算 1 km 稳健起伏度 rel_macro。",
+                effect: "绝对高程 < 500 m 但 1 km 起伏 > 500 m 的深切峡谷自动归入山地大类，避免峡谷陡坡被错归丘陵。",
             },
         ],
     ),
     (
-        "山间盆地",
+        "Level-1B · 对象级盆地提取",
         theme::SEC[1],
         &[
             ParamDoc {
-                name: "识别体系（河谷低平带+对象检验）",
-                default: "legacy 同参数",
-                what: "坝子 = 河流沿岸的冲积平地。主干与您参考脚本 generate_500_area 同参数:                       DEM 河网锚定河谷(替代地类河流矢量), 500m 缓冲内 且 与河高差<5m                       且 坡度<5° 且 起伏<5m; 程序增益: 碎片桥接重组 + 对象级内部起伏                       检验(排除大起伏混入) + 填洞平滑。",
-                effect: "hhgq 实测 87.2km²/1749 个(您参数版 65.8km²/935 个), 自然河谷覆盖更全。",
+                name: "盆地最小面积 (basin_min_ha)",
+                default: "10.0 ha (150 亩)",
+                what: "山地允许域内平缓低位非高台对象经 4-连通闭运算补洞、开运算切窄喉后的最小保留面积。",
+                effect: "调大则仅保留大型坝子与宽谷盆地；调小可保留小型山间洼地，默认 10 ha 为三县最优平衡点。",
             },
             ParamDoc {
-                name: "河网阈值",
-                default: "1 km²",
-                what: "DEM 提取河网的汇流面积门槛, 决定坝子沿哪一级河谷分布。                       等效您原方法的地类河流矢量(河流/湖泊/水库/沟渠)。",
-                effect: "减小 → 支谷沟谷沿岸也出坝子(更全面更碎)；增大 → 只沿干流大坝子。",
+                name: "盆地最小全宽 (basin_min_width_m)",
+                default: "150.0 m",
+                what: "基于各向异性欧氏距离变换 (EDT) 的对象最大内切圆直径下限。",
+                effect: "剔除窄峡谷河床，并对通过对象按 R_ring = clip(1.5*W_in, 600, 2500) m 自适应构建外围抬升环带。",
             },
             ParamDoc {
-                name: "河流缓冲",
-                default: "500 m",
-                what: "距最近河流的水平距离上限(对齐 legacy buffer_distance=500)。",
-                effect: "增大 → 坝子向谷坡扩展；减小 → 紧贴水线。",
+                name: "16 方位围限与双类盆地",
+                default: "有效方位 >= 10/16",
+                what: "要求外环 P75 抬升 >= 20 m 且围限度 >= 0.35（拒收平顶高台/夷平面）；有效方位 >= 10、围限 >= 0.70、伸长率 <= 4.5、PCA 轴比 <= 2.8 判为 1 山间盆地，否则为 2 宽谷盆地。",
+                effect: "防单侧 NoData 或图幅角部截断误判闭合山间盆地。",
             },
             ParamDoc {
-                name: "河流高程差上限",
-                default: "5 m",
-                what: "与最近河流的高差上限(HAND), 即与谷底同高(对齐 elevation_threshold=5)。",
-                effect: "增大 → 更高的阶地/台地并入；减小 → 只留贴水线窄带。",
-            },
-            ParamDoc {
-                name: "坡度上限",
-                default: "5°",
-                what: "逐像元坡度门槛(5m 层 Horn, 对齐 slope_threshold=5)。",
-                effect: "增大 → 缓坡带并入；减小 → 只留平地。",
-            },
-            ParamDoc {
-                name: "局部起伏上限",
-                default: "5 m",
-                what: "5×5 窗(25m)内高差上限(对齐 relief_threshold=5, 5m 层语义)。",
-                effect: "增大 → 微起伏滩地并入；减小 → 只留极平区。",
-            },
-            ParamDoc {
-                name: "最低面积",
-                default: "100 亩",
-                what: "坝子保留的面积下限(归并与平滑后按连通域计)。不足该面积的                       坝子整体转出：海拔一区(<500m)归丘陵下部，其余归山地坡下                       ——不再以碎斑形式留在坝子内部。",
-                effect: "增大 → 只留大坝子(小坝转坡下)；减小 → 小坝子保留。",
-            },
-            ParamDoc {
-                name: "碎斑归并",
-                default: "100 m / 30 亩",
-                what: "坝子域(桥接闭运算圈定)内的小面积非坝子碎斑(细碎坡下/坡中)                       整体并入坝子，使坝子完整连片(对齐 find_and_fill_hole 语义)。                       半径 0 = 关闭归并。",
-                effect: "增大 → 更大通道内的碎斑也并入(坝子更整)；                         碎斑面积上限增大 → 更大碎斑也吞并。",
-            },
-            ParamDoc {
-                name: "内部起伏上限",
-                default: "15 m",
-                what: "对象内高程 P95−P95 差的上限——程序增益判据, 防止整体高差大的                       地块(如包含陡坡的假平地)混入坝子。",
-                effect: "增大 → 容纳更大倾角；减小 → 只要近水平地面。",
-            },
-            ParamDoc {
-                name: "碎片桥接 / 平滑距离",
-                default: "50 m / 50 m",
-                what: "桥接: 被沟渠道路切碎的坝子重组(对齐 smoothing_buffer);                       平滑: 定型后闭运算消锯齿(对齐 smoothing_distance)。",
-                effect: "增大 → 形态更连片圆滑；减小 → 更贴判据细节。",
+                name: "盆地核心坡度守卫 (basin_slope_guard_deg)",
+                default: "8.5°",
+                what: "用于 Level-3 图斑核环精判核心 API，防止陡坎边缘地块误判入盆地。",
+                effect: "坡度超过该阈值的盆缘图斑自动拦截并回落至 6 山地坡下。",
             },
         ],
     ),
     (
-        "丘陵与山地",
-        theme::SEC[3],
+        "Level-2 & 护栏 · 坡位与正则化",
+        theme::SEC[2],
         &[
             ParamDoc {
-                name: "丘陵海拔上限",
-                default: "500 m",
-                what: "海拔低于该值为丘陵(再按起伏度分低丘/高丘)，\
-                       不低于则为山地(按绝对高程分低山/中山/高山/极高山)。",
-                effect: "本区海拔 626~1714m 全部为山地；换区域时若存在\
-                         低海拔丘陵带会自动出现丘陵类。",
+                name: "多尺度谷脊包络 h_rel",
+                default: "180 / 480 / 960 m",
+                what: "三尺度 min/max 包络融合得到连续相对坡位 h_rel ∈ [0, 1]，按三分位划分下/中/上。",
+                effect: "丘陵域 (3/4/5) 与山地斜坡域 (6/7/8) 独立执行 5×5 整型众数平滑与 <0.81 ha 碎斑波前吸收，实现零跨界污染。",
             },
             ParamDoc {
-                name: "亚类起伏度窗口",
-                default: "2000 m",
-                what: "低丘/高丘分界所用的起伏度计算窗口，\
-                       覆盖一个完整丘包所需的邻域尺度。",
-                effect: "增大 → 起伏度趋大、更多划为高丘。",
-            },
-            ParamDoc {
-                name: "低丘起伏度上限",
-                default: "200 m",
-                what: "相对高差低于该值为低丘，200~500m 为高丘（规则图口径）。",
-                effect: "增大 → 更多划为低丘。",
-            },
-        ],
-    ),
-    (
-        "后处理",
-        theme::SEC[4],
-        &[
-            ParamDoc {
-                name: "众数滤波轮数",
-                default: "1",
-                what: "3×3 众数滤波消除椒盐状碎斑，同票时保留原值以保护窄长地物。",
-                effect: "增大 → 更平滑但窄带可能被抹除；0 = 关闭。",
-            },
-            ParamDoc {
-                name: "最小图斑",
-                default: "400 像元(约 1 公顷@5m)",
-                what: "小于该面积的图斑按最近邻并入周边大图斑。",
-                effect: "增大 → 结果更整洁；减小 → 保留更多细碎图斑。",
+                name: "HC-05 山顶缓台护栏",
+                default: "h_rel>0.65 & slope<6° & TPI>+10m",
+                what: "防止喀斯特孤峰或山顶缓台被补洞或平滑误判为盆地 (1/2) 或坡下 (3/6)。",
+                effect: "自动恢复为上部 (5/8)；若紧邻坡下则提升至中部 (4/7)，避免新增上下直触边。",
             },
         ],
     ),
@@ -1577,13 +1376,129 @@ fn install_panic_logger() {
     }));
 }
 
+fn run_cli(args: &[String]) -> i32 {
+    let mut params = topo_core::pipeline::Params::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cli" => {}
+            "--dem" if i + 1 < args.len() => {
+                i += 1;
+                params.dem_path = args[i].clone();
+            }
+            "--out" if i + 1 < args.len() => {
+                i += 1;
+                params.out_dir = args[i].clone();
+            }
+            "--no-diagnostics" => {
+                params.write_diagnostics = false;
+            }
+            "--hill-elev" if i + 1 < args.len() => {
+                i += 1;
+                match args[i].parse::<f64>() {
+                    Ok(v) => params.hill_elev_max_m = v,
+                    Err(_) => {
+                        eprintln!("无效 --hill-elev: {}", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--hill-relief" if i + 1 < args.len() => {
+                i += 1;
+                match args[i].parse::<f64>() {
+                    Ok(v) => params.hill_relief_max_m = v,
+                    Err(_) => {
+                        eprintln!("无效 --hill-relief: {}", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--basin-min-ha" if i + 1 < args.len() => {
+                i += 1;
+                match args[i].parse::<f64>() {
+                    Ok(v) => params.basin_min_ha = v,
+                    Err(_) => {
+                        eprintln!("无效 --basin-min-ha: {}", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--basin-min-width" if i + 1 < args.len() => {
+                i += 1;
+                match args[i].parse::<f64>() {
+                    Ok(v) => params.basin_min_width_m = v,
+                    Err(_) => {
+                        eprintln!("无效 --basin-min-width: {}", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--slope-guard" if i + 1 < args.len() => {
+                i += 1;
+                match args[i].parse::<f64>() {
+                    Ok(v) => params.basin_slope_guard_deg = v,
+                    Err(_) => {
+                        eprintln!("无效 --slope-guard: {}", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "TerraPos v{} (Proto-B v2)\n用法: TerraPos.exe --cli --dem <in.tif> --out <out_dir> [--no-diagnostics] [--hill-elev 500] [--hill-relief 500] [--basin-min-ha 10] [--basin-min-width 150] [--slope-guard 8.5]",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return 0;
+            }
+            other => {
+                eprintln!("未知参数: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    if params.dem_path.is_empty() || params.out_dir.is_empty() {
+        eprintln!("CLI 模式需要同时提供 --dem <path> 与 --out <dir>");
+        return 2;
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let t0 = std::time::Instant::now();
+    match topo_core::pipeline::run(
+        &params,
+        &|p| {
+            println!("[{:5.1}%] {} - {}", p.pct, p.stage, p.msg);
+            true
+        },
+        &cancel,
+    ) {
+        Ok(out) => {
+            println!(
+                "DONE elapsed_s={:.4} valid_px={} patches={}",
+                t0.elapsed().as_secs_f64(),
+                out.raster_report.total_valid_px,
+                out.raster_report.total_patches
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            1
+        }
+    }
+}
+
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--cli" || a == "--help" || a == "-h") {
+        let code = run_cli(&args);
+        std::process::exit(code);
+    }
     install_panic_logger();
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1560.0, 940.0])
             .with_min_inner_size([1100.0, 700.0])
-            .with_title("TerraPos 地形部位划分工具")
+            .with_title(format!("TerraPos v{} 地形部位划分工具 (Proto-B v2)", env!("CARGO_PKG_VERSION")))
             .with_icon(app_icon().expect("app icon")),
         ..Default::default()
     };
@@ -1594,63 +1509,38 @@ fn main() -> eframe::Result {
     )
 }
 
-// ---------------- UI-to-core 映射测试(Task 15) ----------------
+// ---------------- UI-to-core 映射测试 ----------------
 
 #[cfg(test)]
 mod ui_mapping_tests {
     use super::*;
 
-    /// 三档强度选择映射到 0.6/1.0/1.5
     #[test]
-    fn strength_preset_mapping() {
-        let mut p = Params::defaults();
-        p.strength_idx = 0;
-        assert!((p.strength() - 0.6).abs() < 1e-9);
-        p.strength_idx = 1;
-        assert!((p.strength() - 1.0).abs() < 1e-9);
-        p.strength_idx = 2;
-        assert!((p.strength() - 1.5).abs() < 1e-9);
+    fn default_params_match_proto_b_v2() {
+        let p = Params::defaults().to_core();
+        assert!((p.hill_elev_max_m - 500.0).abs() < 1e-9);
+        assert!((p.hill_relief_max_m - 500.0).abs() < 1e-9);
+        assert!((p.basin_min_ha - 10.0).abs() < 1e-9);
+        assert!((p.basin_min_width_m - 150.0).abs() < 1e-9);
+        assert!((p.basin_slope_guard_deg - 8.5).abs() < 1e-9);
+        assert!(p.write_diagnostics);
     }
 
-    /// 精度与盆地倾向的 UI 选择映射到核心枚举
     #[test]
-    fn precision_and_tendency_mapping() {
-        let mut p = Params::defaults();
-        p.precision_idx = 0;
-        p.basin_tendency_idx = 2;
-        let core = p.to_core();
-        assert!(matches!(
-            core.precision,
-            topo_core::pipeline::PrecisionPreset::Fast
-        ));
-        assert!(matches!(
-            core.basin_tendency,
-            topo_core::pipeline::BasinTendency::Loose
-        ));
-        p.precision_idx = 2;
-        let core = p.to_core();
-        assert!(matches!(
-            core.precision,
-            topo_core::pipeline::PrecisionPreset::Detailed
-        ));
+    fn ui_class_colors_match_core_exact_8_classes() {
+        assert_eq!(theme::CLASS_COLORS.len(), 8);
+        for (i, (code, name, col)) in theme::CLASS_COLORS.iter().enumerate() {
+            assert_eq!(*code, (i + 1) as u8);
+            assert_eq!(*name, topo_core::proto_b_v2::CLASS_NAMES[i].1);
+            let rgb = topo_core::proto_b_v2::COLORMAP_RGB[*code as usize];
+            assert_eq!([col.r(), col.g(), col.b()], rgb);
+        }
     }
 
-    /// 亩换算为核心平方米
-    #[test]
-    fn mu_to_square_metres() {
-        let mut p = Params::defaults();
-        p.basin_min_area_mu = 150.0;
-        let core = p.to_core();
-        assert!((core.basin_min_area_m2 - 150.0 * 666.6667).abs() < 1e-6);
-    }
-
-    /// 旧固定窗口/种子策略字段已从应用状态移除(编译级保证),
-    /// 此处验证新状态序列化后不含任何旧字段名
     #[test]
     fn retired_controls_absent_from_state() {
-        let p = Params::defaults();
-        let json = serde_json::to_string(&p.advanced.to_core()).unwrap();
-        for retired in ["SeedMode", "slope_search_m", "basin_pctl", "histogram", "basin_bridge_m"] {
+        let json = serde_json::to_string(&Params::defaults().to_core()).unwrap();
+        for retired in ["precision", "basin_tendency", "postprocess_strength", "stream_areas_km2", "SeedMode"] {
             assert!(!json.contains(retired), "状态中残留旧字段 {retired}");
         }
     }

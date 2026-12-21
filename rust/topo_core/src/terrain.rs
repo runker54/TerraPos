@@ -157,6 +157,7 @@ pub fn hypsometric_rgba(dem: &[f32], w: usize, h: usize) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -197,7 +198,7 @@ mod tests {
         assert!(slope_horn_degrees(&flat, 6, 6, 5.0).iter().all(|&v| v < 1e-5));
         // 每 5m 抬升 5m 的 45° 坡(沿行向); Horn 3x3 对线性面系数 0.5(26.57°, ESRI 已知特性,
         // 真实地形上经邻域统计相互抵消, 不影响分级)
-        let ramp: Vec<f32> = (0..6).flat_map(|y| (0..6).map(move |x| x as f32 * 5.0)).collect();
+        let ramp: Vec<f32> = (0..6).flat_map(|_y| (0..6).map(move |x| x as f32 * 5.0)).collect();
         let sl = slope_horn_degrees(&ramp, 6, 6, 5.0);
         for v in &sl {
             assert!((25.0..=47.0).contains(v), "got {v}");
@@ -232,9 +233,6 @@ mod tests {
         let w = 5usize; let h = 5usize;
         let dem: Vec<f32> = (0..h).flat_map(|y| (0..w).map(move |x| (20 - x) as f32 + y as f32)).collect();
         let out = hillshade_rgba(&dem, w, h, 25.0);
-        for px in out.chunks(4) {
-            assert!(px[0] <= 255);
-        }
         assert!(out[0] < 255 && out[0] > 0);
     }
 

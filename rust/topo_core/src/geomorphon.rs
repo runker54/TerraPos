@@ -353,9 +353,9 @@ mod tests {
         // 中心平地+微噪声: skip=0 时噪声成方向, skip 大时判定平坦
         let (w, h) = (81usize, 81usize);
         let mut dem = vec![100f32; w * h];
-        for i in 0..w * h {
+        for (i, v) in dem.iter_mut().enumerate() {
             if i % 7 == 0 {
-                dem[i] += 0.05; // 5cm 微噪声
+                *v += 0.05; // 5cm 微噪声
             }
         }
         let p0 = geomorphon_pattern(&dem, w, h, 5.0, 40, 40, 100.0, 0.0, 1.0);

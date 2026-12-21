@@ -77,8 +77,8 @@ fn ascending_route_edges_are_segmented_not_negative() {
 /// 每个路由像元沿 flow_to 最多 n 步到达出口; 汇流沿下游非降
 #[test]
 fn routing_reaches_outlet_and_accumulation_monotone() {
-    let (dem, shape) = common::v_valley(201, 201, 10.0);
-    let valid = vec![true; dem.len()];
+    let (dem, _shape) = common::v_valley(201, 201, 10.0);
+    let _valid = vec![true; dem.len()];
     let prepared = topo_core::input::prepare_values(
         dem,
         common::meta_with_keys(201, 201, 10.0, 1, 9001),
@@ -136,7 +136,7 @@ fn streams_are_nested_by_physical_area() {
             let expect =
                 (model.accumulation_cells[i] >= th) as u8;
             assert_eq!(
-                (model.stream_level[i] >= k as u8 + 1) as u8, expect,
+                (model.stream_level[i] > k as u8) as u8, expect,
                 "stream_level mismatch at {i}"
             );
         }
@@ -225,8 +225,8 @@ fn y_network_is_split_at_confluence() {
         "应恰有 1 个汇流节点"
     );
     // 支流 A 源头 (3,0) 与支流 B 源头 (1,0) 的贡献区不同
-    let a = net.contributing_reach_id[0 * 7 + 3];
-    let b = net.contributing_reach_id[0 * 7 + 1];
+    let a = net.contributing_reach_id[3];
+    let b = net.contributing_reach_id[1];
     assert_ne!(a, b, "两条支流贡献区必须不同");
     assert!(a > 0 && b > 0, "贡献区必须非零: {a} {b}");
 }
@@ -294,7 +294,7 @@ fn build_hydro_populates_reaches() {
         .streams[0]
         .iter()
         .zip(model.reaches.reach_id.iter())
-        .filter(|(&s, &r)| s && (r > 0 || model.reaches.node_mask.len() > 0))
+        .filter(|(&s, &r)| s && (r > 0 || !model.reaches.node_mask.is_empty()))
         .count();
     assert!(
         labeled >= stream_cells / 2,

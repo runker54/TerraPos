@@ -9,7 +9,7 @@ use crate::geotiff::{read_f32, GeoMeta};
 use std::path::Path;
 
 /// 栅格形状(分辨率恒为米)
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RasterShape {
     pub width: usize,
     pub height: usize,

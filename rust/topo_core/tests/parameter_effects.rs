@@ -6,10 +6,9 @@ use common::{full_chain, Context};
 use std::sync::atomic::AtomicBool;
 use topo_core::basin::{detect_basins, BasinConfig};
 use topo_core::hydro::{build_hydro, HydroConfig};
-use topo_core::input::{prepare_values, RasterShape};
-use topo_core::pipeline::{
-    run, BasinTendency, Params, PrecisionPreset,
-};
+use topo_core::input::prepare_values;
+use topo_core::pipeline::BasinTendency;
+use topo_core::pipeline::run;
 use topo_core::ridge::build_ridges;
 use topo_core::scale::build_scale_pyramid;
 use topo_core::slope_unit::{build_slope_geometry, build_slope_units};
@@ -98,26 +97,26 @@ fn chain_with(
     (ctx, ridges, units)
 }
 
-/// 预设映射: Fast/Standard/Detailed 解析出不同的粗分辨率与尺度族
+/// 预设与参数校验: 合法 Proto-B v2 参数通过, 非法阈值报错
 #[test]
-fn precision_changes_coarse_resolution_and_scale_family() {
-    let mut p = Params::default();
-    p.precision = PrecisionPreset::Fast;
-    let fast = p.resolved_with(5.0);
-    assert_eq!(fast.coarse_res_m, 50.0, "Fast 应为 max(res,50)");
-    assert_eq!(fast.scale_min_m, 250.0);
-    let mut detailed = p.clone();
-    detailed.precision = PrecisionPreset::Detailed;
-    let d = detailed.resolved_with(5.0);
-    assert_eq!(d.coarse_res_m, 10.0, "Detailed 应为 max(res,10)");
-    assert_eq!(d.scale_max_m, 8000.0);
+fn proto_b_params_validation() {
+    let mut p = topo_core::pipeline::Params::default();
+    assert!(p.to_proto_b().validate().is_ok());
+    p.basin_slope_guard_deg = 0.0;
+    assert!(p.to_proto_b().validate().is_err());
+    p.basin_slope_guard_deg = 8.5;
+    p.basin_min_ha = -1.0;
+    assert!(p.to_proto_b().validate().is_err());
+    p.basin_min_ha = 10.0;
+    p.hill_elev_max_m = -5.0;
+    assert!(p.to_proto_b().validate().is_err());
 }
 
 /// Strict->Loose 单调放宽盆地候选面积
 #[test]
 fn basin_tendency_monotone_relaxes_candidates() {
     let (dem, shape) = common::broad_basin(401, 401, 10.0);
-    let (ctx, ridges, units, geom, morph) = full_chain(dem, shape.width as u32, shape.height as u32, shape.resolution_m);
+    let (ctx, _ridges, units, geom, morph) = full_chain(dem, shape.width as u32, shape.height as u32, shape.resolution_m);
     let cand = |t: BasinTendency| -> usize {
         detect_basins_with_tendency(&ctx, &units, &geom, &morph, t)
             .candidate
@@ -134,7 +133,7 @@ fn basin_tendency_monotone_relaxes_candidates() {
 #[test]
 fn raising_min_area_monotone() {
     let (dem, shape) = common::broad_basin(401, 401, 10.0);
-    let (ctx, ridges, units, geom, morph) = full_chain(dem, shape.width as u32, shape.height as u32, shape.resolution_m);
+    let (ctx, _ridges, units, geom, morph) = full_chain(dem, shape.width as u32, shape.height as u32, shape.resolution_m);
     let acc = |min_area: f64| -> usize {
         detect_basins_stub(&ctx, &units, &geom, &morph, min_area)
             .mask
@@ -309,16 +308,12 @@ fn write_diagnostics_changes_files_only() {
     let meta = common::meta_with_keys(shape.width as u32, shape.height as u32, shape.resolution_m, 1, 9001);
     topo_core::geotiff::write_f32(&p, &meta, &dem).unwrap();
 
-    let make_params = |diag: bool, out: String| -> Params {
-        Params {
+    let make_params = |diag: bool, out: String| -> topo_core::pipeline::Params {
+        topo_core::pipeline::Params {
             dem_path: p.to_string_lossy().into_owned(),
             out_dir: out,
-            precision: PrecisionPreset::Standard,
-            basin_tendency: BasinTendency::Standard,
-            basin_min_area_m2: 66_666.67,
-            postprocess_strength: 1.0,
             write_diagnostics: diag,
-            advanced: Default::default(),
+            ..Default::default()
         }
     };
     let cancelled = AtomicBool::new(false);

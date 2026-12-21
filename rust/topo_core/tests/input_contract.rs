@@ -3,7 +3,7 @@
 mod common;
 
 use common::meta_with_keys;
-use topo_core::geotiff::{read_f32, write_f32, GeoMeta};
+use topo_core::geotiff::{read_f32, write_f32};
 use topo_core::input::{validate_meta, InputConfig, prepare_values};
 
 fn cfg() -> InputConfig {

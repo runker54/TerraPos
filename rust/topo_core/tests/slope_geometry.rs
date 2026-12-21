@@ -3,7 +3,6 @@
 mod common;
 
 use common::{build_context, Context};
-use topo_core::hydro::HydroConfig;
 use topo_core::ridge::build_ridges;
 use topo_core::slope_unit::build_slope_units;
 

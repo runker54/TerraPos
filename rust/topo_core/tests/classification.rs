@@ -95,7 +95,7 @@ fn cleanup_never_crosses_ridge_barrier() {
             let i = y * cw + x;
             if before_ridge[i] == 6 {
                 let cross_ridge = (0..cw).any(|x2| {
-                    let between = ridges.mask[(y * cw + ((x + x2) / 2))] && units.ridge_mask[y * cw + ((x + x2) / 2)];
+                    let between = ridges.mask[y * cw + ((x + x2) / 2)] && units.ridge_mask[y * cw + ((x + x2) / 2)];
                     between && fc.terrain[i] == 5
                 });
                 assert!(!cross_ridge, "像元 {i} 跨脊被清理成 5");
@@ -246,8 +246,8 @@ fn upper_lower_contact_rate_below_one_percent() {
         .unwrap();
     let w = t.shape.width;
     let h = t.shape.height;
-    let is_upper = |c: u8| matches!(c, 3 | 6);
-    let is_lower = |c: u8| matches!(c, 5 | 8);
+    let is_upper = |c: u8| matches!(c, 5 | 8);
+    let is_lower = |c: u8| matches!(c, 3 | 6);
     let (mut contacts, mut total_edges) = (0usize, 0usize);
     for y in 0..h {
         for x in 0..w {
