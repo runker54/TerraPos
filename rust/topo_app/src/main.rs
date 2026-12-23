@@ -1,4 +1,4 @@
-//! TerraPos v0.2.0 地形部位划分工具 — Proto-B v2 西南区 8 部位桌面工作站 + 无头 CLI
+//! TerraPos v0.2.0 地形部位划分工具 — Proto-B v2.1 西南区 8 部位桌面工作站 + 无头 CLI
 //!
 //! 双模式启动:
 //! - 默认双击启动 `eframe/egui` 桌面 GUI
@@ -61,6 +61,8 @@ struct Params {
     basin_min_ha: f64,
     basin_min_width_m: f64,
     basin_slope_guard_deg: f64,
+    basin_rim_rise_m: f64,
+    wide_valley_min_width_m: f64,
     write_diagnostics: bool,
 }
 
@@ -75,11 +77,14 @@ impl Params {
             basin_min_ha: d.basin_min_ha,
             basin_min_width_m: d.basin_min_width_m,
             basin_slope_guard_deg: d.basin_slope_guard_deg,
+            basin_rim_rise_m: d.basin_rim_rise_m,
+            wide_valley_min_width_m: d.wide_valley_min_width_m,
             write_diagnostics: d.write_diagnostics,
         }
     }
 
     fn to_core(&self) -> topo_core::pipeline::Params {
+        let d = topo_core::pipeline::Params::default();
         topo_core::pipeline::Params {
             dem_path: self.dem_path.clone(),
             out_dir: self.out_dir.clone(),
@@ -88,6 +93,10 @@ impl Params {
             basin_min_ha: self.basin_min_ha,
             basin_min_width_m: self.basin_min_width_m,
             basin_slope_guard_deg: self.basin_slope_guard_deg,
+            basin_floor_slope_deg: d.basin_floor_slope_deg,
+            basin_rim_rise_m: self.basin_rim_rise_m,
+            basin_max_inner_relief_m: d.basin_max_inner_relief_m,
+            wide_valley_min_width_m: self.wide_valley_min_width_m,
             write_diagnostics: self.write_diagnostics,
         }
     }
@@ -549,7 +558,7 @@ impl App {
                     WorkerMsg::DemPreview(..) => {}
                     WorkerMsg::Done(report, stats) => {
                         self.result_summary = Some(report);
-                        self.log.push(("✓ Proto-B v2 划分完成, 成果已写入输出目录".into(), false));
+                        self.log.push(("✓ Proto-B v2.1 划分完成, 成果已写入输出目录".into(), false));
                         let base = std::path::Path::new(&self.params.out_dir);
                         if let Ok((data, w, h)) = topo_core::geotiff::read_u8_preview(
                             base.join("terrain_position.tif"),
@@ -633,7 +642,7 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "TerraPos v0.2.0 采用西南区耕地质量评价官方 Proto-B v2 引擎（与新增耕地辅助工具 1:1 数值对齐）：精确输出 8 类地形部位（含山间盆地 1、宽谷盆地 2、丘陵下/中/上 3/4/5、山地坡下/中/上 6/7/8）。拿不准时请保持默认值。",
+                    "TerraPos v0.2.0 采用西南区耕地质量评价官方 Proto-B v2.1 引擎（与新增耕地辅助工具 1:1 数值对齐）：精确输出 8 类地形部位（含山间盆地 1、宽谷盆地 2、丘陵下/中/上 3/4/5、山地坡下/中/上 6/7/8）。拿不准时请保持默认值。",
                 )
                 .color(theme::TEXT_SUB)
                 .small(),
@@ -743,9 +752,9 @@ impl App {
         });
         ui.add_space(8.0);
 
-        card(ui, theme::SEC[1], "02", "Proto-B v2 宏观与盆地参数", |ui| {
+        card(ui, theme::SEC[1], "02", "Proto-B v2.1 宏观与盆地参数", |ui| {
             ui.label(
-                egui::RichText::new("两级物理解耦：500m 丘山分界 + 对象级盆地 + HC-05 护栏")
+                egui::RichText::new("两级物理解耦：500m 丘山分界 + 盆地强判据 + 窄臂剪除 + HC-05")
                     .small()
                     .color(theme::TEXT_DIM),
             );
@@ -753,11 +762,13 @@ impl App {
             num(ui, "深谷起伏上限 (m)", &mut self.params.hill_relief_max_m, 10.0);
             num(ui, "盆地最小面积 (ha)", &mut self.params.basin_min_ha, 0.5);
             ui.label(
-                egui::RichText::new(format!("   ≈ {:.1} 亩（默认 10 ha = 150 亩）", self.params.basin_min_ha * 15.0))
+                egui::RichText::new(format!("   ≈ {:.1} 亩（默认 33.3 ha ≈ 500 亩）", self.params.basin_min_ha * 15.0))
                     .small()
                     .color(theme::TEXT_DIM),
             );
             num(ui, "盆地最小全宽 (m)", &mut self.params.basin_min_width_m, 5.0);
+            num(ui, "盆地围限抬升 (m)", &mut self.params.basin_rim_rise_m, 1.0);
+            num(ui, "宽谷最小谷底宽 (m)", &mut self.params.wide_valley_min_width_m, 10.0);
             num(ui, "盆地核心坡度守卫 (°)", &mut self.params.basin_slope_guard_deg, 0.5);
             ui.checkbox(&mut self.params.write_diagnostics, "输出物理场诊断层 (diagnostics/)");
         });
@@ -789,6 +800,8 @@ impl App {
             self.params.basin_min_ha = d.basin_min_ha;
             self.params.basin_min_width_m = d.basin_min_width_m;
             self.params.basin_slope_guard_deg = d.basin_slope_guard_deg;
+            self.params.basin_rim_rise_m = d.basin_rim_rise_m;
+            self.params.wide_valley_min_width_m = d.wide_valley_min_width_m;
             self.params.write_diagnostics = d.write_diagnostics;
         }
         ui.add_space(4.0);
@@ -1021,7 +1034,7 @@ impl App {
             painter.text(
                 c + egui::vec2(0.0, -30.0),
                 egui::Align2::CENTER_CENTER,
-                "Proto-B v2 · 从 DEM 划分 8 类地形部位",
+                "Proto-B v2.1 · 从 DEM 划分 8 类地形部位",
                 egui::FontId::proportional(19.0),
                 theme::TEXT,
             );
@@ -1151,7 +1164,7 @@ impl eframe::App for App {
                         ui.label(egui::RichText::new("TerraPos").strong().size(17.0));
                         ui.label(
                             egui::RichText::new(format!(
-                                "v{} · Proto-B v2 西南区 8 部位 · 构建 {}",
+                                "v{} · Proto-B v2.1 西南区 8 部位 · 构建 {}",
                                 env!("CARGO_PKG_VERSION"),
                                 env!("BUILD_STAMP")
                             ))
@@ -1300,25 +1313,25 @@ const PARAM_DOCS: &[(&str, egui::Color32, &[ParamDoc])] = &[
         &[
             ParamDoc {
                 name: "盆地最小面积 (basin_min_ha)",
-                default: "10.0 ha (150 亩)",
-                what: "山地允许域内平缓低位非高台对象经 4-连通闭运算补洞、开运算切窄喉后的最小保留面积。",
-                effect: "调大则仅保留大型坝子与宽谷盆地；调小可保留小型山间洼地，默认 10 ha 为三县最优平衡点。",
+                default: "33.3 ha (≈500 亩)",
+                what: "~30 m 分析层平缓低位非高台对象经 3×3 开运算切窄喉及 <2.0 ha 小孔填补后的最小保留面积，且窄臂剪除后残片须满足该门槛。",
+                effect: "调大则仅保留大型坝子与宽谷盆地；调小可保留小型山间洼地，默认 33.3 ha 对齐贵州坝区口径。",
             },
             ParamDoc {
                 name: "盆地最小全宽 (basin_min_width_m)",
                 default: "150.0 m",
-                what: "基于各向异性欧氏距离变换 (EDT) 的对象最大内切圆直径下限。",
-                effect: "剔除窄峡谷河床，并对通过对象按 R_ring = clip(1.5*W_in, 600, 2500) m 自适应构建外围抬升环带。",
+                what: "基于各向异性欧氏距离变换 (EDT) 的对象最大内切圆直径下限，同时用于已接受盆地的窄臂开运算半径 (W/2)。",
+                effect: "剔除窄峡谷河床并剪除盆缘宽度不足的细长窄臂。",
             },
             ParamDoc {
-                name: "16 方位围限与双类盆地",
-                default: "有效方位 >= 10/16",
-                what: "要求外环 P75 抬升 >= 20 m 且围限度 >= 0.35（拒收平顶高台/夷平面）；有效方位 >= 10、围限 >= 0.70、伸长率 <= 4.5、PCA 轴比 <= 2.8 判为 1 山间盆地，否则为 2 宽谷盆地。",
-                effect: "防单侧 NoData 或图幅角部截断误判闭合山间盆地。",
+                name: "围限抬升与双类盆地 (basin_rim_rise_m / wide_valley_min_width_m)",
+                default: "50.0 m / 300.0 m",
+                what: "去趋势内部起伏 <=20 m、拟合平面倾角 <=3°；自适应外环 16 方位 P90 抬升 >=50 m。有效方位 >=10、抬升率 >=75%、PCA <=3.0 判 1 山间盆地；谷底宽 >=300 m、两翼各 >=50% 且总抬升 >=40% 判 2 宽谷盆地，否则自然回落山地斜坡。",
+                effect: "彻底抑制弱围限缓坡与单侧 NoData 误判为盆地。",
             },
             ParamDoc {
                 name: "盆地核心坡度守卫 (basin_slope_guard_deg)",
-                default: "8.5°",
+                default: "6.0°",
                 what: "用于 Level-3 图斑核环精判核心 API，防止陡坎边缘地块误判入盆地。",
                 effect: "坡度超过该阈值的盆缘图斑自动拦截并回落至 6 山地坡下。",
             },
@@ -1443,9 +1456,29 @@ fn run_cli(args: &[String]) -> i32 {
                     }
                 }
             }
+            "--rim-rise" if i + 1 < args.len() => {
+                i += 1;
+                match args[i].parse::<f64>() {
+                    Ok(v) => params.basin_rim_rise_m = v,
+                    Err(_) => {
+                        eprintln!("无效 --rim-rise: {}", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--wide-valley-width" if i + 1 < args.len() => {
+                i += 1;
+                match args[i].parse::<f64>() {
+                    Ok(v) => params.wide_valley_min_width_m = v,
+                    Err(_) => {
+                        eprintln!("无效 --wide-valley-width: {}", args[i]);
+                        return 2;
+                    }
+                }
+            }
             "--help" | "-h" => {
                 println!(
-                    "TerraPos v{} (Proto-B v2)\n用法: TerraPos.exe --cli --dem <in.tif> --out <out_dir> [--no-diagnostics] [--hill-elev 500] [--hill-relief 500] [--basin-min-ha 10] [--basin-min-width 150] [--slope-guard 8.5]",
+                    "TerraPos v{} (Proto-B v2.1)\n用法: TerraPos.exe --cli --dem <in.tif> --out <out_dir> [--no-diagnostics] [--hill-elev 500] [--hill-relief 500] [--basin-min-ha 33.3] [--basin-min-width 150] [--rim-rise 50] [--wide-valley-width 300] [--slope-guard 6]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return 0;
@@ -1498,7 +1531,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1560.0, 940.0])
             .with_min_inner_size([1100.0, 700.0])
-            .with_title(format!("TerraPos v{} 地形部位划分工具 (Proto-B v2)", env!("CARGO_PKG_VERSION")))
+            .with_title(format!("TerraPos v{} 地形部位划分工具 (Proto-B v2.1)", env!("CARGO_PKG_VERSION")))
             .with_icon(app_icon().expect("app icon")),
         ..Default::default()
     };
@@ -1520,9 +1553,13 @@ mod ui_mapping_tests {
         let p = Params::defaults().to_core();
         assert!((p.hill_elev_max_m - 500.0).abs() < 1e-9);
         assert!((p.hill_relief_max_m - 500.0).abs() < 1e-9);
-        assert!((p.basin_min_ha - 10.0).abs() < 1e-9);
+        assert!((p.basin_min_ha - 33.3).abs() < 1e-9);
         assert!((p.basin_min_width_m - 150.0).abs() < 1e-9);
-        assert!((p.basin_slope_guard_deg - 8.5).abs() < 1e-9);
+        assert!((p.basin_slope_guard_deg - 6.0).abs() < 1e-9);
+        assert!((p.basin_floor_slope_deg - 6.0).abs() < 1e-9);
+        assert!((p.basin_rim_rise_m - 50.0).abs() < 1e-9);
+        assert!((p.basin_max_inner_relief_m - 20.0).abs() < 1e-9);
+        assert!((p.wide_valley_min_width_m - 300.0).abs() < 1e-9);
         assert!(p.write_diagnostics);
     }
 

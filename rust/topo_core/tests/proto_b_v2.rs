@@ -12,7 +12,7 @@
 use topo_core::input::RasterShape;
 use topo_core::pipeline::{assert_outputs_not_colliding_dem, run_arrays_for_test, Params};
 use topo_core::proto_b_v2::{
-    classify_parcel_features, compute_proto_b_v2_grid, extract_mountain_basins_coarse,
+    classify_parcel_features, compute_proto_b_v2_grid, extract_mountain_basins,
     min_expected_risk_choice, ParcelFeatures, ProtoBParams, CLASS_NAMES, COLORMAP_RGB,
     MEMBERSHIP_F,
 };
@@ -222,8 +222,9 @@ fn sixteen_sector_valid_coverage_gate_blocks_partial_ib() {
             }
         }
     }
-    let (bc_one, st_one) = extract_mountain_basins_coarse(
+    let (bc_one, st_one) = extract_mountain_basins(
         &z_one, &slp_one, &hrel_one, &tpi1800, &is_mtn, &valid_one, wc, hc, 60.0, 60.0, 10.0, 150.0,
+        6.0, 50.0, 20.0, 300.0,
     );
     assert_eq!(st_one.ib, 0);
     assert!(!bc_one.contains(&1));
@@ -241,8 +242,9 @@ fn sixteen_sector_valid_coverage_gate_blocks_partial_ib() {
         }
     }
     let valid_all = vec![true; n];
-    let (bc_edge, st_edge) = extract_mountain_basins_coarse(
+    let (bc_edge, st_edge) = extract_mountain_basins(
         &z_edge, &slp_edge, &hrel_edge, &tpi1800, &is_mtn, &valid_all, wc, hc, 60.0, 60.0, 10.0, 150.0,
+        6.0, 50.0, 20.0, 300.0,
     );
     assert_eq!(st_edge.ib, 0);
     assert!(!bc_edge.contains(&1));
@@ -262,11 +264,121 @@ fn sixteen_sector_valid_coverage_gate_blocks_partial_ib() {
             }
         }
     }
-    let (bc_full, st_full) = extract_mountain_basins_coarse(
+    let (bc_full, st_full) = extract_mountain_basins(
         &z_full, &slp_full, &hrel_full, &tpi1800, &is_mtn, &valid_all, wc, hc, 60.0, 60.0, 10.0, 150.0,
+        6.0, 50.0, 20.0, 300.0,
     );
     assert_eq!(st_full.ib, 1);
     assert_eq!(bc_full[50 * wc + 50], 1);
+}
+
+#[test]
+fn proto_b_v21_rejects_narrow_valley_and_low_rim_flat() {
+    let hc = 120usize;
+    let wc = 120usize;
+    let n = hc * wc;
+    let is_mtn = vec![true; n];
+    let valid_all = vec![true; n];
+    let tpi1800 = vec![-15.0f32; n];
+
+    // 1) 窄谷底（宽 240 m < 300 m）：两翼抬升 >=50 m 但不达宽谷最小谷底宽门槛 → 拒绝
+    let mut z_narrow = vec![1200.0f32; n];
+    let mut slp_narrow = vec![15.0f32; n];
+    let mut hrel_narrow = vec![0.75f32; n];
+    for y in 40..80 {
+        for x in 56..64 {
+            let i = y * wc + x;
+            z_narrow[i] = 1000.0;
+            slp_narrow[i] = 2.0;
+            hrel_narrow[i] = 0.15;
+        }
+    }
+    let (bc_n, st_n) = extract_mountain_basins(
+        &z_narrow, &slp_narrow, &hrel_narrow, &tpi1800, &is_mtn, &valid_all, wc, hc, 30.0, 30.0,
+        10.0, 150.0, 6.0, 50.0, 20.0, 300.0,
+    );
+    assert_eq!(st_n.total, 0);
+    assert!(st_n.rejected.not_enclosed >= 1);
+    assert!(bc_n.iter().all(|&v| v == 0));
+
+    // 2) 低围限平地（周围仅高出 25 m < 50 m，坡度 8° > 6°）→ 拒绝
+    let mut z_low = vec![1025.0f32; n];
+    let mut slp_low = vec![8.0f32; n];
+    let mut hrel_low = vec![0.20f32; n];
+    for y in 40..80 {
+        for x in 40..80 {
+            let i = y * wc + x;
+            z_low[i] = 1000.0;
+            slp_low[i] = 2.0;
+            hrel_low[i] = 0.15;
+        }
+    }
+    let (bc_l, st_l) = extract_mountain_basins(
+        &z_low, &slp_low, &hrel_low, &tpi1800, &is_mtn, &valid_all, wc, hc, 30.0, 30.0, 33.3, 150.0,
+        6.0, 50.0, 20.0, 300.0,
+    );
+    assert_eq!(st_l.total, 0);
+    assert!(st_l.rejected.not_enclosed >= 1);
+    assert!(bc_l.iter().all(|&v| v == 0));
+}
+
+#[test]
+fn proto_b_v21_min_area_33_3_ha_and_narrow_arm_pruning() {
+    let hc = 120usize;
+    let wc = 120usize;
+    let n = hc * wc;
+    let is_mtn = vec![true; n];
+    let valid_all = vec![true; n];
+    let tpi1800 = vec![-15.0f32; n];
+
+    // 1) 面积约 28.8 ha (< 33.3 ha 默认门槛) → 被 small 拒绝
+    let mut z_sm = vec![1200.0f32; n];
+    let mut slp_sm = vec![18.0f32; n];
+    let mut hrel_sm = vec![0.75f32; n];
+    for y in 44..60 {
+        for x in 40..60 {
+            let i = y * wc + x;
+            z_sm[i] = 1000.0;
+            slp_sm[i] = 2.0;
+            hrel_sm[i] = 0.15;
+        }
+    }
+    let (bc_sm, st_sm) = extract_mountain_basins(
+        &z_sm, &slp_sm, &hrel_sm, &tpi1800, &is_mtn, &valid_all, wc, hc, 30.0, 30.0, 33.3, 150.0,
+        6.0, 50.0, 20.0, 300.0,
+    );
+    assert_eq!(st_sm.total, 0);
+    assert!(st_sm.rejected.small >= 1);
+    assert!(bc_sm.iter().all(|&v| v == 0));
+
+    // 2) 主体盆地（约 57.6 ha）+ 细长窄臂（宽 3 px = 90 m < 150 m，长 20 px）→ 窄臂被剪除
+    let mut z_arm = vec![1200.0f32; n];
+    let mut slp_arm = vec![18.0f32; n];
+    let mut hrel_arm = vec![0.75f32; n];
+    for y in 45..70 {
+        for x in 35..61 {
+            let i = y * wc + x;
+            z_arm[i] = 1000.0;
+            slp_arm[i] = 2.0;
+            hrel_arm[i] = 0.15;
+        }
+    }
+    for y in 56..59 {
+        for x in 61..81 {
+            let i = y * wc + x;
+            z_arm[i] = 1000.0;
+            slp_arm[i] = 2.0;
+            hrel_arm[i] = 0.15;
+        }
+    }
+    let (bc_arm, st_arm) = extract_mountain_basins(
+        &z_arm, &slp_arm, &hrel_arm, &tpi1800, &is_mtn, &valid_all, wc, hc, 30.0, 30.0, 33.3,
+        150.0, 6.0, 50.0, 20.0, 300.0,
+    );
+    assert_eq!(st_arm.ib, 1);
+    assert_eq!(bc_arm[57 * wc + 48], 1);
+    assert_eq!(bc_arm[57 * wc + 75], 0);
+    assert!(st_arm.pruned_ha > 0.0);
 }
 
 #[test]

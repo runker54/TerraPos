@@ -33,12 +33,20 @@ pub struct Params {
     pub hill_elev_max_m: f64,
     /// <500 m 但 1 km 起伏 > 此阈值的深切峡谷归山地（m，默认 500.0）
     pub hill_relief_max_m: f64,
-    /// 盆地最小面积（ha，默认 10.0 = 150 亩）
+    /// 盆地最小面积（ha，默认 33.3 ≈ 500 亩贵州坝区口径）
     pub basin_min_ha: f64,
     /// 盆地最小内切全宽（m，默认 150.0）
     pub basin_min_width_m: f64,
-    /// 图斑级盆地核心坡度守卫上限（°，默认 8.5）
+    /// 图斑级盆地核心坡度守卫上限（°，默认 6.0）
     pub basin_slope_guard_deg: f64,
+    /// 盆底平坦坡度上限（°，默认 6.0）
+    pub basin_floor_slope_deg: f64,
+    /// 单方位外环 P90 围限抬升门槛（m，默认 50.0）
+    pub basin_rim_rise_m: f64,
+    /// 去趋势后盆底内部起伏上限（m，默认 20.0）
+    pub basin_max_inner_relief_m: f64,
+    /// 宽谷盆地最小谷底全宽（m，默认 300.0）
+    pub wide_valley_min_width_m: f64,
     /// 是否输出中间物理场诊断栅格（`diagnostics/`）
     pub write_diagnostics: bool,
 }
@@ -54,6 +62,10 @@ impl Default for Params {
             basin_min_ha: d.basin_min_ha,
             basin_min_width_m: d.basin_min_width_m,
             basin_slope_guard_deg: d.basin_slope_guard_deg,
+            basin_floor_slope_deg: d.basin_floor_slope_deg,
+            basin_rim_rise_m: d.basin_rim_rise_m,
+            basin_max_inner_relief_m: d.basin_max_inner_relief_m,
+            wide_valley_min_width_m: d.wide_valley_min_width_m,
             write_diagnostics: true,
         }
     }
@@ -67,6 +79,10 @@ impl Params {
             basin_min_ha: self.basin_min_ha,
             basin_min_width_m: self.basin_min_width_m,
             basin_slope_guard_deg: self.basin_slope_guard_deg,
+            basin_floor_slope_deg: self.basin_floor_slope_deg,
+            basin_rim_rise_m: self.basin_rim_rise_m,
+            basin_max_inner_relief_m: self.basin_max_inner_relief_m,
+            wide_valley_min_width_m: self.wide_valley_min_width_m,
         }
     }
 }

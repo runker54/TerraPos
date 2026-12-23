@@ -1,4 +1,4 @@
-//! 西南区 8 类地形部位自动获取引擎（Proto-B v2 · 两级物理解耦 + 图斑核环精判）。
+//! 西南区 8 类地形部位自动获取引擎（Proto-B v2.1 · 两级物理解耦 + 盆地强判据 + 窄臂剪除 + 图斑核环精判）。
 //!
 //! 严格逐算子对齐 `cultivated-land-evaluation/src/preparation/terrain_position.py`：
 //! - 编码域（精确 8 类，0=NoData 保留）：
@@ -6,11 +6,13 @@
 //! - Level-1A 宏观地貌：`z_macro < 500 m && rel_macro <= 500 m` 为丘陵（无盆地，低平归 `3`）；
 //!   其余（含 `<500 m` 但 `1 km` 起伏 `>500 m` 深切峡谷）为山地。
 //! - Level-2 连续相对坡位：三尺度谷脊包络（180 / 480 / 960 m）融合得 `h_rel ∈ [0, 1]`。
-//! - Level-1B 山地对象级盆地：粗层（>=60 m）提取平缓低位非高台对象，4-连通闭运算补洞 + 开运算切窄喉，
-//!   按最小面积（默认 `10 ha`）、最小全宽（默认 `150 m`）、自适应外环 `R_ring = clip(1.5*W_in, 600, 2500) m`
-//!   及 16 方位（有效方位 `>= 10/16`）围限度分离 `1 山间盆地` 与 `2 宽谷盆地`。
+//! - Level-1B 山地对象级盆地：~30 m 分析层轻度平滑坡度（`σ=0.5 px`，`<=6.0°`）提取平坦底面，
+//!   禁用闭运算与全量补洞（3×3 开运算切窄喉 + `<2.0 ha` 4-邻域小孔填补），叠加 `σ=300 m` 趋势面
+//!   去趋势起伏（`<=20.0 m`）、OLS 平面倾角（`<=3.0°`）、自适应外环 `R_ring = clip(1.5*W_in, 600, 2500) m`
+//!   16 方位 P90 围限抬升（`>=50.0 m`）与正向双翼宽谷判据（`W >= 300 m`），未达标自然回落山地斜坡；
+//!   已接受对象按 `basin_min_width_m / 2` 执行 EDT 开运算剪除窄臂。
 //! - Level-2B 零跨界正则化：`5×5` 域内众数平滑 + `<0.81 ha` 稀疏波前吸收 + `HC-05` 山顶缓台护栏。
-//! - Level-3 图斑核环精判 API：核心×0.70 + ±90 m 语境环×0.30、`slp_core <= 8.5°` 坡度守卫、
+//! - Level-3 图斑核环精判 API：核心×0.70 + ±90 m 语境环×0.30、`slp_core <= 6.0°` 坡度守卫、
 //!   `HC-05` 护栏及基于隶属度 `F_i` 代价矩阵 `C_ij = |F_i - F_j|` 的最小期望风险判别。
 
 use crate::error::{CoreError, Result};
@@ -92,12 +94,20 @@ pub struct ProtoBParams {
     pub hill_elev_max_m: f64,
     /// <500 m 但 1 km 起伏 > 此阈值的深切峡谷归山地（m，默认 500.0）
     pub hill_relief_max_m: f64,
-    /// 盆地最小面积（ha，默认 10.0 = 150 亩）
+    /// 盆地最小面积（ha，默认 33.3 ≈ 500 亩贵州坝区口径）
     pub basin_min_ha: f64,
     /// 盆地最小内切全宽（m，默认 150.0）
     pub basin_min_width_m: f64,
-    /// 图斑级核心坡度守卫上限（°，默认 8.5）
+    /// 图斑级核心坡度守卫上限（°，默认 6.0）
     pub basin_slope_guard_deg: f64,
+    /// 盆底平坦坡度上限（°，默认 6.0）
+    pub basin_floor_slope_deg: f64,
+    /// 单方位外环 P90 围限抬升门槛（m，默认 50.0）
+    pub basin_rim_rise_m: f64,
+    /// 去趋势后盆底内部起伏上限（m，默认 20.0）
+    pub basin_max_inner_relief_m: f64,
+    /// 宽谷盆地最小谷底全宽（m，默认 300.0）
+    pub wide_valley_min_width_m: f64,
 }
 
 impl Default for ProtoBParams {
@@ -105,9 +115,13 @@ impl Default for ProtoBParams {
         Self {
             hill_elev_max_m: 500.0,
             hill_relief_max_m: 500.0,
-            basin_min_ha: 10.0,
+            basin_min_ha: 33.3,
             basin_min_width_m: 150.0,
-            basin_slope_guard_deg: 8.5,
+            basin_slope_guard_deg: 6.0,
+            basin_floor_slope_deg: 6.0,
+            basin_rim_rise_m: 50.0,
+            basin_max_inner_relief_m: 20.0,
+            wide_valley_min_width_m: 300.0,
         }
     }
 }
@@ -134,6 +148,27 @@ impl ProtoBParams {
                 "basin_slope_guard_deg 必须在 (0, 45] 范围内".into(),
             ));
         }
+        if !self.basin_floor_slope_deg.is_finite()
+            || self.basin_floor_slope_deg <= 0.0
+            || self.basin_floor_slope_deg > 30.0
+        {
+            return Err(CoreError::Invalid(
+                "basin_floor_slope_deg 必须在 (0, 30] 范围内".into(),
+            ));
+        }
+        if !self.basin_rim_rise_m.is_finite() || self.basin_rim_rise_m <= 0.0 {
+            return Err(CoreError::Invalid("basin_rim_rise_m 必须为正有限数".into()));
+        }
+        if !self.basin_max_inner_relief_m.is_finite() || self.basin_max_inner_relief_m <= 0.0 {
+            return Err(CoreError::Invalid(
+                "basin_max_inner_relief_m 必须为正有限数".into(),
+            ));
+        }
+        if !self.wide_valley_min_width_m.is_finite() || self.wide_valley_min_width_m <= 0.0 {
+            return Err(CoreError::Invalid(
+                "wide_valley_min_width_m 必须为正有限数".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -142,7 +177,10 @@ impl ProtoBParams {
 pub struct BasinRejectedStats {
     pub small: usize,
     pub narrow: usize,
-    pub mesa_low_rim: usize,
+    pub low_rim: usize,
+    pub inner_relief: usize,
+    pub tilted: usize,
+    pub not_enclosed: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -152,6 +190,7 @@ pub struct BasinStats {
     pub ib: usize,
     #[serde(rename = "WV")]
     pub wv: usize,
+    pub pruned_ha: f64,
     pub rejected: BasinRejectedStats,
     pub adaptive_r_ring_range_m: [f64; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,6 +227,10 @@ pub struct ReportParams {
     pub basin_min_ha: f64,
     pub basin_min_width_m: f64,
     pub basin_slope_guard_deg: f64,
+    pub basin_floor_slope_deg: f64,
+    pub basin_rim_rise_m: f64,
+    pub basin_max_inner_relief_m: f64,
+    pub wide_valley_min_width_m: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1073,56 +1116,35 @@ fn dilate8_bool(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
     out
 }
 
-fn binary_dilation_4(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
-    let mut out = mask.to_vec();
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            if mask[row + x] {
-                if x > 0 {
-                    out[row + x - 1] = true;
-                }
-                if x + 1 < w {
-                    out[row + x + 1] = true;
-                }
-                if y > 0 {
-                    out[row - w + x] = true;
-                }
-                if y + 1 < h {
-                    out[row + w + x] = true;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// 4-连通二值腐蚀（对齐 `scipy.ndimage.binary_erosion(m, struct4, border_value=0)`）。
-fn binary_erosion_4(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
+/// 8-连通二值腐蚀（对齐 `scipy.ndimage.binary_erosion(m, np.ones((3,3)), border_value=0)`）。
+fn binary_erosion_8(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
     let mut out = vec![false; w * h];
     if w < 3 || h < 3 {
         return out;
     }
     for y in 1..(h - 1) {
-        let row = y * w;
+        let r0 = (y - 1) * w;
+        let r1 = y * w;
+        let r2 = (y + 1) * w;
         for x in 1..(w - 1) {
-            let i = row + x;
-            out[i] = mask[i] && mask[i - 1] && mask[i + 1] && mask[i - w] && mask[i + w];
+            out[r1 + x] = mask[r0 + x - 1]
+                && mask[r0 + x]
+                && mask[r0 + x + 1]
+                && mask[r1 + x - 1]
+                && mask[r1 + x]
+                && mask[r1 + x + 1]
+                && mask[r2 + x - 1]
+                && mask[r2 + x]
+                && mask[r2 + x + 1];
         }
     }
     out
 }
 
-/// 4-连通二值闭运算（对齐 `scipy.ndimage.binary_closing(m, struct4)`）。
-fn binary_closing_4(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
-    let d = binary_dilation_4(mask, w, h);
-    binary_erosion_4(&d, w, h)
-}
-
-/// 4-连通二值开运算（对齐 `scipy.ndimage.binary_opening(m, struct4)`）。
-fn binary_opening_4(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
-    let e = binary_erosion_4(mask, w, h);
-    binary_dilation_4(&e, w, h)
+/// 8-连通二值开运算（对齐 `scipy.ndimage.binary_opening(m, np.ones((3,3)))`）。
+fn binary_opening_8(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
+    let e = binary_erosion_8(mask, w, h);
+    dilate8_bool(&e, w, h)
 }
 
 /// 4-连通孔洞填充（对齐 `scipy.ndimage.binary_fill_holes`）。
@@ -1201,40 +1223,6 @@ fn label_4(mask: &[bool], w: usize, h: usize) -> (Vec<u32>, usize) {
             if y + 1 < h && mask[i + w] && lbl[i + w] == 0 {
                 lbl[i + w] = cur;
                 stack.push(i + w);
-            }
-        }
-    }
-    (lbl, cur as usize)
-}
-
-fn label_8(mask: &[bool], w: usize, h: usize) -> (Vec<u32>, usize) {
-    let n = w * h;
-    let mut lbl = vec![0u32; n];
-    let mut cur = 0u32;
-    let mut stack = Vec::new();
-    for s in 0..n {
-        if !mask[s] || lbl[s] != 0 {
-            continue;
-        }
-        cur += 1;
-        lbl[s] = cur;
-        stack.push(s);
-        while let Some(i) = stack.pop() {
-            let x = i % w;
-            let y = i / w;
-            let x0 = x.saturating_sub(1);
-            let x1 = (x + 1).min(w - 1);
-            let y0 = y.saturating_sub(1);
-            let y1 = (y + 1).min(h - 1);
-            for yy in y0..=y1 {
-                let off = yy * w;
-                for xx in x0..=x1 {
-                    let j = off + xx;
-                    if mask[j] && lbl[j] == 0 {
-                        lbl[j] = cur;
-                        stack.push(j);
-                    }
-                }
             }
         }
     }
@@ -1497,83 +1485,159 @@ fn median_f32(vals: &mut [f32]) -> f64 {
 }
 
 // =============================================================================
-// Level-1B：粗层山地对象级盆地提取（自适应外环 + 16 方位围限 + PCA 轴比）
+// Level-1B：山地对象级盆地提取（Proto-B v2.1 强判据 + 窄臂剪除）
 // =============================================================================
 
+/// 解 3×3 线性方程组 A * x = b（f64 列主元高斯消元）。
+fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut piv = col;
+        let mut best = a[col][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > best {
+                best = v;
+                piv = r;
+            }
+        }
+        if best < 1e-18 {
+            return None;
+        }
+        if piv != col {
+            a.swap(col, piv);
+            b.swap(col, piv);
+        }
+        let diag = a[col][col];
+        let piv_row = a[col];
+        let piv_b = b[col];
+        for (row, rhs) in a.iter_mut().skip(col + 1).zip(b.iter_mut().skip(col + 1)) {
+            let factor = row[col] / diag;
+            row[col] = 0.0;
+            for (cell, &pv) in row.iter_mut().skip(col + 1).zip(piv_row.iter().skip(col + 1)) {
+                *cell -= factor * pv;
+            }
+            *rhs -= factor * piv_b;
+        }
+    }
+    let mut x = [0.0f64; 3];
+    for r in (0..3).rev() {
+        let mut s = b[r];
+        for c in (r + 1)..3 {
+            s -= a[r][c] * x[c];
+        }
+        x[r] = s / a[r][r];
+    }
+    Some(x)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn extract_mountain_basins_coarse(
-    z_c: &[f32],
-    slp_c: &[f32],
-    h_rel_c: &[f32],
-    tpi1800_c: &[f32],
-    is_mtn_c: &[bool],
-    valid_c: &[bool],
-    wc: usize,
-    hc: usize,
-    coarse_px_m: f64,
-    coarse_py_m: f64,
+pub fn extract_mountain_basins(
+    z: &[f32],
+    slope: &[f32],
+    h_rel: &[f32],
+    tpi1800: &[f32],
+    is_mtn: &[bool],
+    valid: &[bool],
+    wb: usize,
+    hb: usize,
+    px_m: f64,
+    py_m: f64,
     basin_min_ha: f64,
     basin_min_width_m: f64,
+    floor_slope_deg: f64,
+    rim_rise_m: f64,
+    max_inner_relief_m: f64,
+    wide_valley_min_width_m: f64,
 ) -> (Vec<u8>, BasinStats) {
-    let n = wc * hc;
-    let mut basin_c = vec![0u8; n];
+    let n = wb * hb;
+    let mut basin = vec![0u8; n];
     let mut stats = BasinStats {
         adaptive_r_ring_range_m: [600.0, 2500.0],
         ..Default::default()
     };
-    if hc < 3 || wc < 3 {
-        return (basin_c, stats);
+    if hb < 3 || wb < 3 {
+        return (basin, stats);
     }
-    let cell_m = (coarse_px_m * coarse_py_m).sqrt();
-    let px_area_m2 = coarse_px_m * coarse_py_m;
+    let px_area_m2 = px_m * py_m;
     let px_area_ha = px_area_m2 / 10_000.0;
 
-    let mut basin_domain = vec![false; n];
-    let mut cand = vec![false; n];
-    let mut any_cand = false;
+    let mut domain = vec![false; n];
+    let mut floor = vec![false; n];
+    let mut any_floor = false;
     for i in 0..n {
-        let non_summit = h_rel_c[i] <= 0.55 && tpi1800_c[i] <= 10.0;
-        let dom = is_mtn_c[i] && valid_c[i] && non_summit;
-        basin_domain[i] = dom;
-        if dom && slp_c[i] <= 6.5 && h_rel_c[i] <= 0.42 && tpi1800_c[i] <= 8.0 {
-            cand[i] = true;
-            any_cand = true;
+        let dom = is_mtn[i] && valid[i] && h_rel[i] <= 0.55 && tpi1800[i] <= 10.0;
+        domain[i] = dom;
+        if dom && slope[i] <= floor_slope_deg as f32 && h_rel[i] <= 0.42 && tpi1800[i] <= 8.0 {
+            floor[i] = true;
+            any_floor = true;
         }
     }
-    if !any_cand {
-        return (basin_c, stats);
+    if !any_floor {
+        return (basin, stats);
     }
 
-    let closed = binary_closing_4(&cand, wc, hc);
-    let filled = binary_fill_holes_4(&closed, wc, hc);
+    // 禁止闭运算与全量 binary_fill_holes；3×3 开运算切断窄喉，不设“为空则回退”分支
+    let opened = binary_opening_8(&floor, wb, hb);
+    any_floor = false;
     for i in 0..n {
-        cand[i] = filled[i] && basin_domain[i];
+        floor[i] = opened[i] && domain[i];
+        if floor[i] {
+            any_floor = true;
+        }
     }
-    if cell_m <= 75.0 {
-        let opened = binary_opening_4(&cand, wc, hc);
-        let mut any_open = false;
-        let mut masked_open = vec![false; n];
-        for i in 0..n {
-            if opened[i] && basin_domain[i] {
-                masked_open[i] = true;
-                any_open = true;
+    if !any_floor {
+        return (basin, stats);
+    }
+
+    // 仅填补面积 < 2.0 ha 的内部小孔（4 邻域）
+    let filled = binary_fill_holes_4(&floor, wb, hb);
+    let mut holes = vec![false; n];
+    let mut any_hole = false;
+    for i in 0..n {
+        if filled[i] && !floor[i] {
+            holes[i] = true;
+            any_hole = true;
+        }
+    }
+    if any_hole {
+        let (hlbl, hn) = label_4(&holes, wb, hb);
+        if hn > 0 {
+            let mut hcnt = vec![0usize; hn + 1];
+            for &id in &hlbl {
+                if id > 0 {
+                    hcnt[id as usize] += 1;
+                }
+            }
+            for i in 0..n {
+                let id = hlbl[i] as usize;
+                if id > 0 && (hcnt[id] as f64 * px_area_ha) < 2.0 {
+                    floor[i] = true;
+                }
             }
         }
-        if any_open {
-            cand = masked_open;
+    }
+    any_floor = false;
+    for i in 0..n {
+        floor[i] &= valid[i];
+        if floor[i] {
+            any_floor = true;
         }
     }
+    if !any_floor {
+        return (basin, stats);
+    }
 
-    let (lbl, n_comp) = label_8(&cand, wc, hc);
+    // 4 邻域连通标记，过滤小于最小面积的组件
+    let (lbl, n_comp) = label_4(&floor, wb, hb);
     if n_comp == 0 {
-        return (basin_c, stats);
+        return (basin, stats);
     }
 
     let mut comp_counts = vec![0usize; n_comp + 1];
-    let mut bbox = vec![(hc, 0usize, wc, 0usize); n_comp + 1]; // (r0, r1, c0, c1)
-    for y in 0..hc {
-        let off = y * wc;
-        for x in 0..wc {
+    let mut bbox = vec![(hb, 0usize, wb, 0usize); n_comp + 1]; // (r0, r1, c0, c1)
+    for y in 0..hb {
+        let off = y * wb;
+        for x in 0..wb {
             let id = lbl[off + x] as usize;
             if id > 0 {
                 comp_counts[id] += 1;
@@ -1594,19 +1658,61 @@ pub fn extract_mountain_basins_coarse(
         }
     }
 
-    let min_px_coarse = ((basin_min_ha / px_area_ha.max(1e-12)) - 1e-9).ceil() as usize;
-    let r_in_m = 120.0_f64;
+    let min_px = ((basin_min_ha / px_area_ha.max(1e-12)) - 1e-9).ceil() as usize;
+    let mut small_mask = vec![false; n_comp + 1];
+    let mut has_non_small = false;
+    for id in 1..=n_comp {
+        let cnt = comp_counts[id];
+        if cnt < min_px || (cnt as f64 * px_area_ha) < basin_min_ha {
+            small_mask[id] = true;
+            stats.rejected.small += 1;
+        } else {
+            has_non_small = true;
+        }
+    }
+    if !has_non_small {
+        return (basin, stats);
+    }
+
+    // 全层趋势面（只算一次，σ = 300 m）：用于对象内部去趋势起伏判别
+    let cell_m = (px_m * py_m).sqrt();
+    let sig = 300.0 / cell_m.max(1e-6);
+    let floor_f32: Vec<f32> = floor.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect();
+    let z_floor_src: Vec<f32> = (0..n).map(|i| if floor[i] { z[i] } else { 0.0 }).collect();
+    let num = gaussian_filter_reflect(&z_floor_src, wb, hb, sig);
+    let den = gaussian_filter_reflect(&floor_f32, wb, hb, sig);
+    drop(floor_f32);
+    drop(z_floor_src);
+    let trend: Vec<f32> = (0..n)
+        .map(|i| {
+            if den[i] > 1e-3 {
+                num[i] / den[i].max(1e-6)
+            } else {
+                z[i]
+            }
+        })
+        .collect();
+    drop(num);
+    drop(den);
+
+    let r_in_m = 150.0_f64;
+    let r_prune_m = basin_min_width_m / 2.0;
+    let mut pruned_px = 0usize;
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let scale_ang = 16.0 / two_pi;
+    let mut sec_angles = [0.0f64; 16];
+    for (k, sa) in sec_angles.iter_mut().enumerate() {
+        *sa = -std::f64::consts::PI + (k as f64 + 0.5) * (two_pi / 16.0);
+    }
     let mut r_rings_used = Vec::new();
 
     for obj_id in 1..=n_comp {
         let n_px = comp_counts[obj_id];
-        if n_px == 0 {
+        if n_px == 0 || small_mask[obj_id] {
             continue;
         }
-        if n_px < min_px_coarse || (n_px as f64 * px_area_ha) < basin_min_ha {
-            stats.rejected.small += 1;
-            continue;
-        }
+
+        // 紧致切片补 1 像元 False 边框，确保边界对象内切全宽 EDT 精确
         let (br0, br1, bc0, bc1) = bbox[obj_id];
         let sh = br1 - br0;
         let sw = bc1 - bc0;
@@ -1614,7 +1720,7 @@ pub fn extract_mountain_basins_coarse(
         let ph = sh + 2;
         let mut padded_obj = vec![false; pw * ph];
         for y in 0..sh {
-            let s_off = (br0 + y) * wc + bc0;
+            let s_off = (br0 + y) * wb + bc0;
             let d_off = (y + 1) * pw + 1;
             for x in 0..sw {
                 if lbl[s_off + x] == obj_id as u32 {
@@ -1622,122 +1728,147 @@ pub fn extract_mountain_basins_coarse(
                 }
             }
         }
-        let (edt, _) = edt_sampling(&padded_obj, pw, ph, coarse_py_m, coarse_px_m);
+        let (edt, _) = edt_sampling(&padded_obj, pw, ph, py_m, px_m);
         let max_width_m = 2.0 * edt.into_iter().fold(0.0_f64, f64::max);
         if max_width_m < basin_min_width_m {
             stats.rejected.narrow += 1;
             continue;
         }
 
+        // 自适应外环 [150 m, clip(1.5 * W, 600 m, 2500 m)]
         let r_ring_m = (1.5 * max_width_m).clamp(600.0, 2500.0);
-        let pad_y = (r_ring_m / coarse_py_m.max(1e-6)).ceil() as usize + 1;
-        let pad_x = (r_ring_m / coarse_px_m.max(1e-6)).ceil() as usize + 1;
+        let pad_y = (r_ring_m / py_m.max(1e-6)).ceil() as usize + 1;
+        let pad_x = (r_ring_m / px_m.max(1e-6)).ceil() as usize + 1;
         let r0 = br0.saturating_sub(pad_y);
-        let r1 = (br1 + pad_y).min(hc);
+        let r1 = (br1 + pad_y).min(hb);
         let c0 = bc0.saturating_sub(pad_x);
-        let c1 = (bc1 + pad_x).min(wc);
+        let c1 = (bc1 + pad_x).min(wb);
         let lh = r1 - r0;
         let lw = c1 - c0;
 
+        let mut obj = vec![false; lh * lw];
         let mut not_obj = vec![true; lh * lw];
         let mut obj_coords = Vec::with_capacity(n_px);
         let mut obj_z = Vec::with_capacity(n_px);
-        let mut sum_y = 0f64;
-        let mut sum_x = 0f64;
+        let mut resid_obj = Vec::with_capacity(n_px);
+        let mut sum_y = 0.0f64;
+        let mut sum_x = 0.0f64;
         for y in 0..lh {
-            let g_off = (r0 + y) * wc + c0;
+            let g_off = (r0 + y) * wb + c0;
             let l_off = y * lw;
             for x in 0..lw {
                 if lbl[g_off + x] == obj_id as u32 {
+                    obj[l_off + x] = true;
                     not_obj[l_off + x] = false;
                     obj_coords.push((y, x));
-                    obj_z.push(z_c[g_off + x]);
+                    let zv = z[g_off + x];
+                    obj_z.push(zv);
+                    resid_obj.push(zv - trend[g_off + x]);
                     sum_y += y as f64;
                     sum_x += x as f64;
                 }
             }
         }
-        let (dist_out, _) = edt_sampling(&not_obj, lw, lh, coarse_py_m, coarse_px_m);
-        let cy_obj = sum_y / n_px as f64;
-        let cx_obj = sum_x / n_px as f64;
-        let z_inner = median_f32(&mut obj_z);
-
-        let mut ring_z = Vec::new();
-        let mut hi_cnt = 0usize;
-        let mut sec_tot = [0u32; 16];
-        let mut sec_hi = [0u32; 16];
-        let scale_ang = 16.0 / (2.0 * std::f64::consts::PI);
-
+        let (dist_out, _) = edt_sampling(&not_obj, lw, lh, py_m, px_m);
+        let mut has_ring = false;
         for y in 0..lh {
-            let g_off = (r0 + y) * wc + c0;
+            let g_off = (r0 + y) * wb + c0;
             let l_off = y * lw;
-            let dy_m = (y as f64 - cy_obj) * coarse_py_m;
             for x in 0..lw {
                 let d = dist_out[l_off + x];
-                if d >= r_in_m && d <= r_ring_m && valid_c[g_off + x] {
-                    let zv = z_c[g_off + x];
-                    ring_z.push(zv);
-                    let is_hi = (zv as f64 - z_inner) >= 20.0;
-                    if is_hi {
-                        hi_cnt += 1;
-                    }
-                    let dx_m = (x as f64 - cx_obj) * coarse_px_m;
+                if d >= r_in_m && d <= r_ring_m && valid[g_off + x] {
+                    has_ring = true;
+                    break;
+                }
+            }
+            if has_ring {
+                break;
+            }
+        }
+        if !has_ring {
+            stats.rejected.low_rim += 1;
+            continue;
+        }
+
+        // 内部去趋势起伏判别：P95 - P5 <= max_inner_relief_m
+        let inner_relief =
+            percentile_linear(&mut resid_obj, 95.0) - percentile_linear(&mut resid_obj, 5.0);
+        if inner_relief > max_inner_relief_m {
+            stats.rejected.inner_relief += 1;
+            continue;
+        }
+
+        // 最小二乘拟合平面倾角判别：z = a + b*x + c*y（居中提高数值稳定性），倾角 <= 3.0°
+        let cy_obj = sum_y / n_px as f64;
+        let cx_obj = sum_x / n_px as f64;
+        let mut ata = [[0.0f64; 3]; 3];
+        let mut atz = [0.0f64; 3];
+        for (idx, &(oy, ox)) in obj_coords.iter().enumerate() {
+            let xm = (ox as f64 - cx_obj) * px_m;
+            let ym = (oy as f64 - cy_obj) * py_m;
+            let zv = obj_z[idx] as f64;
+            let row = [1.0, xm, ym];
+            for r in 0..3 {
+                atz[r] += row[r] * zv;
+                for c in 0..3 {
+                    ata[r][c] += row[r] * row[c];
+                }
+            }
+        }
+        if let Some(coef) = solve_3x3(ata, atz) {
+            let plane_deg = coef[1].hypot(coef[2]).atan().to_degrees();
+            if plane_deg > 3.0 {
+                stats.rejected.tilted += 1;
+                continue;
+            }
+        }
+
+        // 16 方位 P90 围限抬升判别（每个扇区至少 3 个环带像元才计为有效方位）
+        let z_floor = median_f32(&mut obj_z);
+        let mut sec_vals: [Vec<f32>; 16] = std::array::from_fn(|_| Vec::new());
+        for y in 0..lh {
+            let g_off = (r0 + y) * wb + c0;
+            let l_off = y * lw;
+            let dy_m = (y as f64 - cy_obj) * py_m;
+            for x in 0..lw {
+                let d = dist_out[l_off + x];
+                if d >= r_in_m && d <= r_ring_m && valid[g_off + x] {
+                    let dx_m = (x as f64 - cx_obj) * px_m;
                     let ang = dy_m.atan2(dx_m);
                     let sec = (((ang + std::f64::consts::PI) * scale_ang).floor() as i32) & 15;
-                    sec_tot[sec as usize] += 1;
-                    if is_hi {
-                        sec_hi[sec as usize] += 1;
-                    }
+                    sec_vals[sec as usize].push((z[g_off + x] as f64 - z_floor) as f32);
                 }
             }
-        }
-        if ring_z.is_empty() {
-            stats.rejected.mesa_low_rim += 1;
-            continue;
-        }
-        let rim_rise = percentile_linear(&mut ring_z, 75.0) - z_inner;
-        let enc_pix = hi_cnt as f64 / ring_z.len() as f64;
-
-        let mut valid_sec_cnt = 0usize;
-        let mut valid_sec_hi = 0usize;
-        let mut any_sec_cnt = 0usize;
-        let mut any_sec_hi = 0usize;
-        for s in 0..16 {
-            if sec_tot[s] >= 3 {
-                valid_sec_cnt += 1;
-                if (sec_hi[s] as f64) >= 0.50 * (sec_tot[s] as f64) {
-                    valid_sec_hi += 1;
-                }
-            }
-            if sec_tot[s] > 0 {
-                any_sec_cnt += 1;
-                if (sec_hi[s] as f64) >= 0.50 * (sec_tot[s] as f64) {
-                    any_sec_hi += 1;
-                }
-            }
-        }
-        let enc_16 = if valid_sec_cnt > 0 {
-            valid_sec_hi as f64 / valid_sec_cnt as f64
-        } else if any_sec_cnt > 0 {
-            any_sec_hi as f64 / any_sec_cnt as f64
-        } else {
-            0.0
-        };
-        let enclosure = 0.5 * enc_pix + 0.5 * enc_16;
-        if rim_rise < 20.0 || enclosure < 0.35 {
-            stats.rejected.mesa_low_rim += 1;
-            continue;
         }
 
-        let area_m2 = n_px as f64 * px_area_m2;
-        let elongation = area_m2 / (max_width_m * max_width_m).max(1.0);
-        let pca_ratio = if n_px >= 3 {
-            let mut sxx = 0f64;
-            let mut syy = 0f64;
-            let mut sxy = 0f64;
+        let mut valid_sec = [false; 16];
+        let mut raised_sec = [false; 16];
+        let mut n_valid_sec = 0usize;
+        let mut n_raised_valid = 0usize;
+        for k in 0..16 {
+            if sec_vals[k].len() >= 3 {
+                valid_sec[k] = true;
+                n_valid_sec += 1;
+                if percentile_linear(&mut sec_vals[k], 90.0) >= rim_rise_m {
+                    raised_sec[k] = true;
+                    n_raised_valid += 1;
+                }
+            }
+        }
+        if n_valid_sec == 0 {
+            stats.rejected.low_rim += 1;
+            continue;
+        }
+        let raised_frac = n_raised_valid as f64 / n_valid_sec as f64;
+
+        // PCA 轴比与主轴方向角（与扇区角同一 (y, x) 约定）
+        let (pca_ratio, major_ang) = if n_px >= 3 {
+            let mut sxx = 0.0f64;
+            let mut syy = 0.0f64;
+            let mut sxy = 0.0f64;
             for &(oy, ox) in &obj_coords {
-                let dy = (oy as f64 - cy_obj) * coarse_py_m;
-                let dx = (ox as f64 - cx_obj) * coarse_px_m;
+                let dy = (oy as f64 - cy_obj) * py_m;
+                let dx = (ox as f64 - cx_obj) * px_m;
                 syy += dy * dy;
                 sxx += dx * dx;
                 sxy += dy * dx;
@@ -1750,34 +1881,160 @@ pub fn extract_mountain_basins_coarse(
             let disc = ((a - d) * (a - d) + 4.0 * b * b).sqrt();
             let l_min = (0.5 * (tr - disc)).max(1e-6);
             let l_max = (0.5 * (tr + disc)).max(l_min);
-            (l_max / l_min).sqrt()
+            let ratio = (l_max / l_min).sqrt();
+            let (vy, vx) = if (l_max - d).abs() >= (l_max - a).abs() {
+                (l_max - d, b)
+            } else {
+                (b, l_max - a)
+            };
+            let ang = if vy.abs() > 1e-18 || vx.abs() > 1e-18 {
+                vy.atan2(vx)
+            } else {
+                0.0
+            };
+            (ratio, ang)
         } else {
-            1.0
+            (1.0, 0.0)
         };
 
-        let bcode = if valid_sec_cnt >= MIN_IB_VALID_SECTORS
-            && enclosure >= 0.70
-            && elongation <= 4.5
-            && pca_ratio <= 2.8
+        // 垂直主轴两翼抬升率（|d| 在 (π/4, 3π/4) 区间）
+        let mut left_tot = 0usize;
+        let mut left_hi = 0usize;
+        let mut right_tot = 0usize;
+        let mut right_hi = 0usize;
+        for k in 0..16 {
+            if !valid_sec[k] {
+                continue;
+            }
+            let d_ang = (sec_angles[k] - major_ang + std::f64::consts::PI).rem_euclid(two_pi)
+                - std::f64::consts::PI;
+            let ad = d_ang.abs();
+            if ad > std::f64::consts::PI * 0.25 && ad < std::f64::consts::PI * 0.75 {
+                if d_ang > 0.0 {
+                    left_tot += 1;
+                    if raised_sec[k] {
+                        left_hi += 1;
+                    }
+                } else {
+                    right_tot += 1;
+                    if raised_sec[k] {
+                        right_hi += 1;
+                    }
+                }
+            }
+        }
+        let left_frac = if left_tot > 0 {
+            left_hi as f64 / left_tot as f64
+        } else {
+            0.0
+        };
+        let right_frac = if right_tot > 0 {
+            right_hi as f64 / right_tot as f64
+        } else {
+            0.0
+        };
+
+        // 强判据正交分离 山间盆地(1) vs 宽谷盆地(2)，严禁兜底归入宽谷
+        let bcode = if n_valid_sec >= MIN_IB_VALID_SECTORS && raised_frac >= 0.75 && pca_ratio <= 3.0
         {
-            stats.ib += 1;
             1u8
+        } else if max_width_m >= wide_valley_min_width_m
+            && left_frac >= 0.50
+            && right_frac >= 0.50
+            && raised_frac >= 0.40
+        {
+            2u8
+        } else {
+            stats.rejected.not_enclosed += 1;
+            continue;
+        };
+
+        // 窄臂剪除：按 basin_min_width_m / 2 执行欧氏距离变换开运算，残片 < basin_min_ha 丢弃
+        let lpw = lw + 2;
+        let lph = lh + 2;
+        let mut pad_lobj = vec![false; lpw * lph];
+        for y in 0..lh {
+            let s_off = y * lw;
+            let d_off = (y + 1) * lpw + 1;
+            pad_lobj[d_off..(d_off + lw)].copy_from_slice(&obj[s_off..(s_off + lw)]);
+        }
+        let (edt_in_pad, _) = edt_sampling(&pad_lobj, lpw, lph, py_m, px_m);
+        let mut not_eroded = vec![true; lh * lw];
+        let mut any_eroded = false;
+        for y in 0..lh {
+            let p_off = (y + 1) * lpw + 1;
+            let l_off = y * lw;
+            for x in 0..lw {
+                if edt_in_pad[p_off + x] >= r_prune_m {
+                    not_eroded[l_off + x] = false;
+                    any_eroded = true;
+                }
+            }
+        }
+        let mut pruned = vec![false; lh * lw];
+        let mut any_pruned = false;
+        if any_eroded {
+            let (d_to_eroded, _) = edt_sampling(&not_eroded, lw, lh, py_m, px_m);
+            for i in 0..(lh * lw) {
+                if obj[i] && d_to_eroded[i] <= r_prune_m {
+                    pruned[i] = true;
+                    any_pruned = true;
+                }
+            }
+        }
+
+        let mut keep = vec![false; lh * lw];
+        let mut keep_cnt = 0usize;
+        if any_pruned {
+            let (plbl, pn) = label_4(&pruned, lw, lh);
+            if pn > 0 {
+                let mut pcnt = vec![0usize; pn + 1];
+                for &id in &plbl {
+                    if id > 0 {
+                        pcnt[id as usize] += 1;
+                    }
+                }
+                for i in 0..(lh * lw) {
+                    let id = plbl[i] as usize;
+                    if id > 0 && pcnt[id] >= min_px && (pcnt[id] as f64 * px_area_ha) >= basin_min_ha
+                    {
+                        keep[i] = true;
+                        keep_cnt += 1;
+                    }
+                }
+            }
+        }
+
+        if keep_cnt == 0 {
+            stats.rejected.narrow += 1;
+            continue;
+        }
+
+        for y in 0..lh {
+            let g_off = (r0 + y) * wb + c0;
+            let l_off = y * lw;
+            for x in 0..lw {
+                if keep[l_off + x] {
+                    basin[g_off + x] = bcode;
+                }
+            }
+        }
+        if bcode == 1 {
+            stats.ib += 1;
         } else {
             stats.wv += 1;
-            2u8
-        };
+        }
         stats.total += 1;
         r_rings_used.push(r_ring_m);
-        for &(oy, ox) in &obj_coords {
-            basin_c[(r0 + oy) * wc + (c0 + ox)] = bcode;
-        }
+        pruned_px += n_px - keep_cnt;
     }
 
+    stats.pruned_ha = ((pruned_px as f64 * px_area_ha) * 100.0).round() / 100.0;
     if !r_rings_used.is_empty() {
         let mean_r = r_rings_used.iter().sum::<f64>() / r_rings_used.len() as f64;
         stats.mean_r_ring_m = Some((mean_r * 10.0).round() / 10.0);
     }
-    (basin_c, stats)
+    (basin, stats)
 }
 
 // =============================================================================
@@ -2006,7 +2263,6 @@ pub fn compute_proto_b_v2_grid(
     for v in &mut h_rel_w {
         *v = v.clamp(0.0, 1.0);
     }
-    drop(z_w);
 
     let is_hill_w: Vec<bool> = (0..nw)
         .map(|i| z_macro_w[i] < hill_elev && rel_macro_w[i] <= hill_rel)
@@ -2018,48 +2274,66 @@ pub fn compute_proto_b_v2_grid(
 
     check_ok(55.0, "Level-1B：提取山地对象级山间盆地与宽谷盆地 ...")?;
     let t_basin = Instant::now();
-    let c_ratio = (coarse_factor / work_factor).max(1);
-    let slp_c = if ww == wc && hw == hc {
-        slope_w.clone()
-    } else {
-        let (s, sw2, sh2) = downsample_block_mean_f32(&slope_w, ww, hw, c_ratio);
-        if sw2 == wc && sh2 == hc {
-            s
-        } else {
-            resize_bilinear(&slope_w, ww, hw, wc, hc, None)
-        }
-    };
-    let h_rel_c = if ww == wc && hw == hc {
-        h_rel_w.clone()
-    } else {
-        let (h2, sw2, sh2) = downsample_block_mean_f32(&h_rel_w, ww, hw, c_ratio);
-        if sw2 == wc && sh2 == hc {
-            h2
-        } else {
-            resize_bilinear(&h_rel_w, ww, hw, wc, hc, None)
-        }
-    };
-
-    let (basin_c, basin_stats) = extract_mountain_basins_coarse(
-        &z_c,
-        &slp_c,
-        &h_rel_c,
-        &tpi1800_c,
-        &basin_eligible_c,
-        &valid_c,
-        wc,
-        hc,
-        coarse_px,
-        coarse_py,
-        params.basin_min_ha,
-        params.basin_min_width_m,
-    );
     drop(z_c);
-    drop(slp_c);
-    drop(h_rel_c);
     drop(tpi1800_c);
     drop(basin_eligible_c);
     drop(valid_c);
+
+    let target_b = round_even_usize(30.0 / work_res.max(1e-6)).max(1);
+    let cw = (coarse_factor / work_factor).max(1);
+    let b = (1..=cw)
+        .filter(|&d| cw.is_multiple_of(d) && d <= target_b)
+        .max()
+        .unwrap_or(1);
+    let (zb, h_rel_b, tpi1800_b, valid_b, elig_b, wb_b, hb_b) = if b == 1 {
+        (
+            z_w,
+            h_rel_w.clone(),
+            tpi1800_w.clone(),
+            valid_w.clone(),
+            basin_eligible_w.clone(),
+            ww,
+            hw,
+        )
+    } else {
+        let (zb2, wb2, hb2) = downsample_block_mean_f32(&z_w, ww, hw, b);
+        drop(z_w);
+        let (hr2, _, _) = downsample_block_mean_f32(&h_rel_w, ww, hw, b);
+        let (t18_2, _, _) = downsample_block_mean_f32(&tpi1800_w, ww, hw, b);
+        let vb2 = downsample_block_mean_bool(&valid_w, ww, hw, b);
+        let eb2 = downsample_block_mean_bool(&basin_eligible_w, ww, hw, b);
+        (zb2, hr2, t18_2, vb2, eb2, wb2, hb2)
+    };
+    let b_px = work_px * b as f64;
+    let b_py = work_py * b as f64;
+    let zb_smooth = gaussian_filter_reflect(&zb, wb_b, hb_b, 0.5);
+    let slope_floor = slope_deg_anisotropic(&zb_smooth, wb_b, hb_b, b_py, b_px);
+    drop(zb_smooth);
+
+    let (basin_b, basin_stats) = extract_mountain_basins(
+        &zb,
+        &slope_floor,
+        &h_rel_b,
+        &tpi1800_b,
+        &elig_b,
+        &valid_b,
+        wb_b,
+        hb_b,
+        b_px,
+        b_py,
+        params.basin_min_ha,
+        params.basin_min_width_m,
+        params.basin_floor_slope_deg,
+        params.basin_rim_rise_m,
+        params.basin_max_inner_relief_m,
+        params.wide_valley_min_width_m,
+    );
+    drop(zb);
+    drop(slope_floor);
+    drop(h_rel_b);
+    drop(tpi1800_b);
+    drop(elig_b);
+    drop(valid_b);
 
     // HC-05 高凸缓坡山顶台地显式护栏
     let hc05_w: Vec<bool> = (0..nw)
@@ -2071,8 +2345,11 @@ pub fn compute_proto_b_v2_grid(
         })
         .collect();
 
-    let mut basin_w = resize_nearest_u8(&basin_c, wc, hc, ww, hw, c_to_w);
-    drop(basin_c);
+    let mut basin_w = if b > 1 {
+        resize_nearest_u8(&basin_b, wb_b, hb_b, ww, hw, Some(b))
+    } else {
+        basin_b
+    };
     for i in 0..nw {
         if !basin_eligible_w[i] || hc05_w[i] || h_rel_w[i] > 0.55 || tpi300_w[i] > 10.0 {
             basin_w[i] = 0;
@@ -2080,6 +2357,7 @@ pub fn compute_proto_b_v2_grid(
     }
 
     if basin_w.iter().any(|&v| v > 0) {
+        let floor_slope_f32 = params.basin_floor_slope_deg as f32;
         let b1: Vec<bool> = basin_w.iter().map(|&v| v == 1).collect();
         let b2: Vec<bool> = basin_w.iter().map(|&v| v == 2).collect();
         let d1 = if b1.iter().any(|&b| b) {
@@ -2099,7 +2377,7 @@ pub fn compute_proto_b_v2_grid(
                 && basin_eligible_w[i]
                 && valid_w[i]
                 && !hc05_w[i]
-                && slope_w[i] <= 7.5
+                && slope_w[i] <= floor_slope_f32
                 && h_rel_w[i] <= 0.38
                 && tpi1800_w[i] <= 8.0
                 && tpi300_w[i] <= 10.0
@@ -2587,7 +2865,8 @@ pub fn compute_raster_report(
     }
 
     ProtoBRasterReport {
-        algorithm: "Proto-B v2 (西南区 500 m 官方口径 + 对象级盆地 + 最小期望风险)".to_string(),
+        algorithm: "Proto-B v2.1 (西南区 500 m 官方口径 + 盆地强判据 + 窄臂剪除 + 最小期望风险)"
+            .to_string(),
         crs: crs_str.to_string(),
         width: cols,
         height: rows,
@@ -2606,24 +2885,32 @@ pub fn compute_raster_report(
             basin_min_ha: params.basin_min_ha,
             basin_min_width_m: params.basin_min_width_m,
             basin_slope_guard_deg: params.basin_slope_guard_deg,
+            basin_floor_slope_deg: params.basin_floor_slope_deg,
+            basin_rim_rise_m: params.basin_rim_rise_m,
+            basin_max_inner_relief_m: params.basin_max_inner_relief_m,
+            wide_valley_min_width_m: params.wide_valley_min_width_m,
         },
     }
 }
 
 pub fn format_text_report(rep: &ProtoBRasterReport) -> String {
     let mut s = String::new();
-    s.push_str("TerraPos v0.2.0 — Proto-B v2 地形部位划分报告\n");
-    s.push_str("==============================================\n");
+    s.push_str("TerraPos v0.2.0 — Proto-B v2.1 地形部位划分报告\n");
+    s.push_str("================================================\n");
     s.push_str(&format!(
         "算法: {}\n坐标系: {} | 网格: {}x{} @ {:.2} x {:.2} m\n",
         rep.algorithm, rep.crs, rep.width, rep.height, rep.cell_size_x_m, rep.cell_size_y_m
     ));
     s.push_str(&format!(
-        "参数: 丘山界={:.0}m | 深谷起伏={:.0}m | 盆地>={:.1}ha/{:.0}m | 坡度守卫<={:.1}°\n\n",
+        "参数: 丘山界={:.0}m | 深谷起伏={:.0}m | 盆地>={:.1}ha/{:.0}m | 盆底坡度<={:.1}° | 围限抬升>={:.0}m | 内部起伏<={:.0}m | 宽谷宽>={:.0}m | 坡度守卫<={:.1}°\n\n",
         rep.params.hill_elev_max_m,
         rep.params.hill_relief_max_m,
         rep.params.basin_min_ha,
         rep.params.basin_min_width_m,
+        rep.params.basin_floor_slope_deg,
+        rep.params.basin_rim_rise_m,
+        rep.params.basin_max_inner_relief_m,
+        rep.params.wide_valley_min_width_m,
         rep.params.basin_slope_guard_deg
     ));
     s.push_str("类别统计 (编码 名称 隶属度F 像元数 面积km² 占比% 斑块数 中位ha):\n");
@@ -2638,13 +2925,17 @@ pub fn format_text_report(rep: &ProtoBRasterReport) -> String {
         rep.total_valid_px, rep.total_valid_km2, rep.total_patches
     ));
     s.push_str(&format!(
-        "盆地对象: 总 {} (山间 {}, 宽谷 {}) | 拒绝(小面积 {}, 窄喉 {}, 高台/低围限 {})\n",
+        "盆地对象: 总 {} (山间 {}, 宽谷 {}) | 窄臂剪除 {:.2} ha | 拒绝(小面积 {}, 窄喉 {}, 低围限 {}, 内部起伏 {}, 倾斜 {}, 未围合 {})\n",
         rep.basin_objects.total,
         rep.basin_objects.ib,
         rep.basin_objects.wv,
+        rep.basin_objects.pruned_ha,
         rep.basin_objects.rejected.small,
         rep.basin_objects.rejected.narrow,
-        rep.basin_objects.rejected.mesa_low_rim
+        rep.basin_objects.rejected.low_rim,
+        rep.basin_objects.rejected.inner_relief,
+        rep.basin_objects.rejected.tilted,
+        rep.basin_objects.rejected.not_enclosed
     ));
     if let Some(mr) = rep.basin_objects.mean_r_ring_m {
         s.push_str(&format!(
